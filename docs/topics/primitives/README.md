@@ -22,17 +22,19 @@ normalised first, and written files use LF.
 | `opencode` | `${XDG_CONFIG_HOME:-~/.config}/opencode/commands/<name>.md`: `description` | `…/opencode/agents/<name>.md`: `description`, `mode: subagent` |
 | `cursor` | `~/.cursor/commands/<name>.md`: the body only (plain Markdown) | `~/.cursor/agents/<name>.md`: `name`, `description` |
 | `codex` | none (`~/.codex/prompts` is deprecated in favour of skills) | `~/.codex/agents/<name>.toml`: `name`, `description`, `developer_instructions` |
+| `grok` | `$GROK_HOME/commands/<name>.md` (default `~/.grok`): `description`, `argument-hint` | `$GROK_HOME/agents/<name>.md`: `name`, `description`, `model: inherit` |
 | `antigravity` | none | none |
 
-An agent is skipped when its root directory (`~/.claude`, `~/.cursor`, `~/.codex`,
+An agent is skipped when its root directory (`~/.claude`, `~/.cursor`, `~/.codex`, `$GROK_HOME`,
 `…/opencode`) does not exist. Commands and agents belong to a target's `links` domain, with its
 rules and skills: `--targets claude:links` includes them, `--targets claude:mcp` does not.
 
 These locations and formats come from the agents' documentation and source as of 2026-11
 (Claude Code slash commands and subagents docs; OpenCode `packages/opencode` config loader;
-Cursor commands and agents docs; Codex custom prompts and agents docs). Antigravity's agent
-directory is not documented well enough to write to. Cursor also reads `~/.claude/agents/`, so it
-sees a Claude copy too; its own copy wins on a name clash.
+Cursor commands and agents docs; Codex custom prompts and agents docs; Grok Build user guide
+under `$GROK_HOME/docs/user-guide/`). Antigravity's agent directory is not documented well enough
+to write to. Cursor also reads `~/.claude/agents/`, so it sees a Claude copy too; its own copy
+wins on a name clash.
 
 ## A command
 
