@@ -324,3 +324,37 @@ describe("import and pull repairs (Baker Street PR #34 decision check)", () => {
     expect(r.stderr).toContain('"a/b"');
   });
 });
+
+describe("Grok is not an import/pull source yet (Baker Street BS-agent-hub-99-r1 H-F-1)", () => {
+  test("import and pull refuse --from grok (flyingrobots/agent-hub#100)", () => {
+    const { hub, env } = machine();
+    for (const args of [
+      ["import", "--dir", hub, "--from", "grok"],
+      ["pull", "--from", "grok", "mcp/demo", "--dir", hub],
+    ]) {
+      const r = run(args, env);
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr).toMatch(/--from needs one of/);
+      expect(r.stderr).not.toMatch(/\bgrok\b/);
+    }
+    const help = run(["import", "--help"], env);
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout + help.stderr).not.toMatch(/--from <agent>.*\bgrok\b/s);
+  });
+
+  test("default import does not read an installed $GROK_HOME", () => {
+    const { home, hub, env, writeJson } = machine();
+    mkdirSync(join(home, ".grok"), { recursive: true });
+    writeFileSync(
+      join(home, ".grok", "config.toml"),
+      `[mcp_servers.from-grok]\ncommand = "/usr/bin/true"\n`,
+    );
+    writeJson(join(home, ".cursor", "mcp.json"), {
+      mcpServers: { "from-cursor": { type: "stdio", command: "/usr/bin/true" } },
+    });
+    const r = run(["import", "--dir", hub, "--only", "mcp", "--apply"], env);
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(join(hub, "mcp", "from-grok", "mcp.json"))).toBe(false);
+    expect(existsSync(join(hub, "mcp", "from-cursor", "mcp.json"))).toBe(true);
+  });
+});
