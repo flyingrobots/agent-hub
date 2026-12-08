@@ -36,7 +36,7 @@ type Format = "md" | "md-body" | "toml";
 /** Where each agent reads user-scope commands and agents (null: not supported or deprecated). */
 type PrimitiveTarget = {
   agent: AgentId;
-  root: (home: string, configBase: string) => string;
+  root: (home: string, configBase: string, grokHome?: string) => string;
   commands: { dir: string; format: Format } | null;
   agents: { dir: string; format: Format } | null;
 };
@@ -67,6 +67,13 @@ export const PRIMITIVE_TARGETS: readonly PrimitiveTarget[] = [
     root: (h) => join(h, ".codex"),
     commands: null,
     agents: { dir: "agents", format: "toml" },
+  },
+  {
+    // Grok Build: Markdown commands/agents under $GROK_HOME (default ~/.grok).
+    agent: "grok",
+    root: (h, _c, g) => g ?? join(h, ".grok"),
+    commands: { dir: "commands", format: "md" },
+    agents: { dir: "agents", format: "md" },
   },
 ] as const;
 
@@ -107,7 +114,7 @@ const PORTABLE: Record<Kind, string[]> = {
   command: ["description", "argument-hint", "targets"],
   agent: ["description", "model", "targets"],
 };
-const TARGETABLE = new Set<AgentId>(["claude", "opencode", "cursor", "codex"]);
+const TARGETABLE = new Set<AgentId>(["claude", "opencode", "cursor", "codex", "grok"]);
 
 /** Refuse anything that would mean different things to different agents. */
 function validate(src: Source): void {
@@ -191,7 +198,9 @@ function render(src: Source, t: PrimitiveTarget, format: Format): string {
   const front: Record<string, unknown> = {};
   if (src.kind === "command") {
     if (desc !== undefined) front.description = desc;
-    if (t.agent === "claude" && src.front["argument-hint"] !== undefined) front["argument-hint"] = src.front["argument-hint"];
+    if ((t.agent === "claude" || t.agent === "grok") && src.front["argument-hint"] !== undefined) {
+      front["argument-hint"] = src.front["argument-hint"];
+    }
   } else if (t.agent === "opencode") {
     // OpenCode names agents by file and defaults a new one to a primary agent.
     front.description = desc;
@@ -199,7 +208,7 @@ function render(src: Source, t: PrimitiveTarget, format: Format): string {
   } else {
     front.name = src.name;
     front.description = desc;
-    if (t.agent === "claude" && src.front.model === "inherit") front.model = "inherit";
+    if ((t.agent === "claude" || t.agent === "grok") && src.front.model === "inherit") front.model = "inherit";
   }
   Object.assign(front, extra);
   return `${yamlFront(front)}${src.body}`;
@@ -213,6 +222,7 @@ export function desiredPrimitiveFiles(
   home: string,
   configBase: string,
   active: ReadonlySet<AgentId>,
+  grokHome: string = join(home, ".grok"),
 ): DesiredFile[] {
   const sources: Source[] = [];
   for (const kind of ["command", "agent"] as const) {
@@ -257,12 +267,12 @@ export function desiredPrimitiveFiles(
     }
   };
   for (const t of PRIMITIVE_TARGETS) {
-    if (!active.has(t.agent) || !existsSync(t.root(home, configBase))) continue;
+    if (!active.has(t.agent) || !existsSync(t.root(home, configBase, grokHome))) continue;
     for (const src of sources) {
       const where = src.kind === "command" ? t.commands : t.agents;
       if (!where) continue;
       const ext = where.format === "toml" ? "toml" : "md";
-      const dst = join(t.root(home, configBase), where.dir, `${src.name}.${ext}`);
+      const dst = join(t.root(home, configBase, grokHome), where.dir, `${src.name}.${ext}`);
       const phys = physical(dst);
       if (phys === hubReal || phys.startsWith(`${hubReal}${sep}`)) {
         throw new PrimitiveError(`${dst} resolves into the hub (${phys}); a symlinked ${t.agent} ${where.dir} directory would overwrite the hub's own files. Make ${dirname(dst)} a real directory`);
@@ -285,11 +295,16 @@ export function desiredPrimitiveFiles(
 }
 
 /** The agent whose primitives directory holds dst, under the current HOME and config base. */
-export function primitiveOwner(dst: string, home: string, configBase: string): AgentId | null {
+export function primitiveOwner(
+  dst: string,
+  home: string,
+  configBase: string,
+  grokHome: string = join(home, ".grok"),
+): AgentId | null {
   for (const t of PRIMITIVE_TARGETS) {
     for (const where of [t.commands, t.agents]) {
       if (!where) continue;
-      const dir = join(t.root(home, configBase), where.dir);
+      const dir = join(t.root(home, configBase, grokHome), where.dir);
       if (dst.startsWith(`${dir}${sep}`) && !dst.slice(dir.length + 1).includes(sep)) return t.agent;
     }
   }
@@ -316,10 +331,11 @@ export function planPrimitives(
   configBase: string,
   state: OwnershipStateV2,
   active: ReadonlySet<AgentId>,
-  flags: { adopt: boolean; force: boolean },
+  flags: { adopt: boolean; force: boolean; grokHome?: string },
 ): PlannedFileOp[] {
+  const grokHome = flags.grokHome ?? join(home, ".grok");
   const plans: PlannedFileOp[] = [];
-  const desired = desiredPrimitiveFiles(hub, home, configBase, active);
+  const desired = desiredPrimitiveFiles(hub, home, configBase, active, grokHome);
   const desiredDst = new Set(desired.map((d) => d.dst));
   const mk = (
     action: PlannedFileOp["action"],
@@ -383,7 +399,7 @@ export function planPrimitives(
 
   for (const [dst, rec] of Object.entries(state.files).sort(([a], [b]) => (a < b ? -1 : 1))) {
     if (desiredDst.has(dst)) continue;
-    const owner = primitiveOwner(dst, home, configBase);
+    const owner = primitiveOwner(dst, home, configBase, grokHome);
     if (owner === null || !active.has(owner)) continue;
     const before = captureFileSnapshot(dst);
     const d = { dst, kind: rec.kind };

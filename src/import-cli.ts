@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { LINK_TARGETS, linkTargetRoot, MCP_ADAPTER_BY_ID, xdgConfigBase } from "./adapters.ts";
+import { LINK_TARGETS, linkTargetRoot, MCP_ADAPTER_BY_ID, resolveGrokHome, xdgConfigBase } from "./adapters.ts";
 import { runSync } from "./cli.ts";
 import { detectPlaintextSecrets } from "./env-refs.ts";
 import {
@@ -28,6 +28,7 @@ export type ImportOptions = {
   homeDir?: string;
   xdgConfigHome?: string;
   xdgStateHome?: string;
+  grokHome?: string;
   from?: AgentId;
   only?: "rules" | "skills" | "mcp";
   rewriteSecrets?: boolean;
@@ -79,10 +80,15 @@ function recorder(onEvent?: (e: OutputEvent) => void) {
 }
 
 /** Every server an agent's config holds now, or null when the agent is not installed. */
-export function readNativeMcp(agent: AgentId, homeDir: string, configBase: string): Map<string, unknown> | null {
+export function readNativeMcp(
+  agent: AgentId,
+  homeDir: string,
+  configBase: string,
+  grokHome: string = resolveGrokHome(homeDir),
+): Map<string, unknown> | null {
   const adapter = MCP_ADAPTER_BY_ID[agent];
-  if (!existsSync(adapter.rootDir(homeDir, configBase))) return null;
-  const path = adapter.configPath(homeDir, configBase);
+  if (!existsSync(adapter.rootDir(homeDir, configBase, grokHome))) return null;
+  const path = adapter.configPath(homeDir, configBase, grokHome);
   const out = new Map<string, unknown>();
   if (!existsSync(path)) return out;
   let map: unknown;
@@ -162,6 +168,7 @@ export function runImport(opts: ImportOptions): Run {
   const r = recorder(opts.onEvent);
   const home = opts.homeDir ?? homedir();
   const configBase = xdgConfigBase(home, opts.xdgConfigHome);
+  const grokHome = resolveGrokHome(home, opts.grokHome ?? process.env.GROK_HOME);
   const hub = canonicalizeHubPath(opts.hubDir, home, process.cwd());
   const phase = opts.apply ? "sync" : "plan";
   // Item lines wait until the run knows whether it will write: a refused run reports them as
@@ -189,12 +196,12 @@ export function runImport(opts: ImportOptions): Run {
       // Agents not being imported from count as installed (for disabling) but are not read, so
       // a broken config elsewhere cannot block --from.
       if (!chooseAgents(opts.from).includes(agent)) {
-        if (existsSync(MCP_ADAPTER_BY_ID[agent].rootDir(home, configBase))) installed.add(agent);
+        if (existsSync(MCP_ADAPTER_BY_ID[agent].rootDir(home, configBase, grokHome))) installed.add(agent);
         continue;
       }
       let m: Map<string, unknown> | null;
       try {
-        m = readNativeMcp(agent, home, configBase);
+        m = readNativeMcp(agent, home, configBase, grokHome);
       } catch (err) {
         r.conflict(`cannot read ${agent}'s MCP config: ${err instanceof Error ? err.message : String(err)}`, "fix the file, or import --from another agent");
         refusals++;
@@ -283,7 +290,7 @@ export function runImport(opts: ImportOptions): Run {
       const found = new Map<string, string[]>();
       for (const t of LINK_TARGETS) {
         if (!chooseAgents(opts.from).includes(t.targetId as AgentId) || !t.rulesRel) continue;
-        const p = join(linkTargetRoot(t, home, configBase), t.rulesRel);
+        const p = join(linkTargetRoot(t, home, configBase, grokHome), t.rulesRel);
         if (!existsSync(p) || lstatSync(p).isSymbolicLink() || !statSync(p).isFile()) continue;
         const text = readFileSync(p, "utf8");
         found.set(text, [...(found.get(text) ?? []), p]);
@@ -317,7 +324,7 @@ export function runImport(opts: ImportOptions): Run {
     const byName = new Map<string, Array<{ dir: string; digest: string }>>();
     for (const t of LINK_TARGETS) {
       if (!chooseAgents(opts.from).includes(t.targetId as AgentId) || !t.skillsRel) continue;
-      const root = join(linkTargetRoot(t, home, configBase), t.skillsRel);
+      const root = join(linkTargetRoot(t, home, configBase, grokHome), t.skillsRel);
       if (!existsSync(root) || lstatSync(root).isSymbolicLink()) continue;
       for (const name of readdirSync(root).sort()) {
         const dir = join(root, name);
@@ -400,6 +407,7 @@ export function runPull(opts: PullOptions): Run {
   const r = recorder(opts.onEvent);
   const home = opts.homeDir ?? homedir();
   const configBase = xdgConfigBase(home, opts.xdgConfigHome);
+  const grokHome = resolveGrokHome(home, opts.grokHome ?? process.env.GROK_HOME);
   const hub = canonicalizeHubPath(opts.hubDir, home, process.cwd());
   const phase = opts.apply ? "sync" : "plan";
   const { kind, name } = opts.item;
@@ -412,7 +420,7 @@ export function runPull(opts: PullOptions): Run {
   let write: () => void;
   let dest: string;
   if (kind === "mcp") {
-    const native = readNativeMcp(opts.from, home, configBase);
+    const native = readNativeMcp(opts.from, home, configBase, grokHome);
     if (native === null) return fail(`${opts.from} is not installed here`);
     const raw = native.get(name);
     if (raw === undefined) return fail(`${opts.from} has no MCP server "${name}"`);
@@ -469,7 +477,7 @@ export function runPull(opts: PullOptions): Run {
   } else {
     const t = LINK_TARGETS.find((x) => x.targetId === opts.from && x.skillsRel);
     if (!t) return fail(`${opts.from} has no skills directory`);
-    const dir = join(linkTargetRoot(t, home, configBase), t.skillsRel!, name);
+    const dir = join(linkTargetRoot(t, home, configBase, grokHome), t.skillsRel!, name);
     if (!existsSync(dir) || lstatSync(dir).isSymbolicLink() || !existsSync(join(dir, "SKILL.md"))) {
       return fail(`${opts.from} has no skill directory "${name}" of its own`);
     }
@@ -527,7 +535,7 @@ with --apply, and writes nothing if any item is refused.
 
 Options:
       --dir <path>          Hub directory (as for sync-agents)
-      --from <agent>        Read only this agent: antigravity, claude, codex, cursor, opencode
+      --from <agent>        Read only this agent: antigravity, claude, codex, cursor, grok, opencode
       --only <kind>         Import only rules, skills or mcp
       --rewrite-secrets     Replace literals that look like credentials with \${env:NAME}
                             (only the variable names are printed)

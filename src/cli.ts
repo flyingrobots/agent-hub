@@ -2,7 +2,7 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { xdgConfigBase } from "./adapters.ts";
+import { resolveGrokHome, xdgConfigBase } from "./adapters.ts";
 import { IMPORT_USAGE, parseSubcommand, PULL_USAGE, runImport, runPull, type ParsedSubcommand, type PullOptions } from "./import-cli.ts";
 import { formatExplainBlock, formatOpSummary, opData, resetOutput, SCHEMAS, schemaEvents, writeEvents, writeFailed, type OutputEvent, type SchemaId } from "./output.ts";
 import { applyLinkOp, planLinkSync, type PlannedLinkOp } from "./links.ts";
@@ -82,7 +82,7 @@ Options:
       --explain                    Print observed state, intended state, ownership basis, reason,
                                    and next step for each object without modifying disk
       --targets <csv>              Restrict sync/check/dry-run/explain to specific target(s):
-                                   antigravity, claude, codex, cursor, opencode, or one
+                                   antigravity, claude, codex, cursor, grok, opencode, or one
                                    domain of one, e.g. opencode:mcp or cursor:links
                                    (excluded targets are never pruned). Replaces the
                                    config.json "disabledTargets" list for this run
@@ -205,6 +205,7 @@ function buildSyncPlan(
     scope: TargetScope;
     configPath: string;
     configBase: string;
+    grokHome: string;
     disownLegacy: Array<{ agent: AgentId; name: string }>;
     /** Where the generated rules file lives while this machine has machine instructions. */
     rulesPath: string;
@@ -238,6 +239,7 @@ function buildSyncPlan(
             force: opts.force,
             activeTargets: opts.scope.links,
             configBase: opts.configBase,
+            grokHome: opts.grokHome,
             plannedSkillSources: stagedSkills.plannedSkillSources,
             ...(machineRules
               ? {
@@ -258,6 +260,7 @@ function buildSyncPlan(
         : planPrimitives(canonicalHubPath, homeDir, opts.configBase, state, opts.scope.links, {
             adopt: opts.adopt,
             force: opts.force,
+            grokHome: opts.grokHome,
           });
 
     const mcpPlan = opts.skillOnly
@@ -268,6 +271,7 @@ function buildSyncPlan(
           activeTargets: opts.scope.mcp,
           configPath: opts.configPath,
           configBase: opts.configBase,
+          grokHome: opts.grokHome,
           disownLegacy: opts.disownLegacy,
         });
 
@@ -405,6 +409,7 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
     return done(1);
   }
   const configBase = xdgConfigBase(homeDir, xdgConfigHome);
+  const grokHome = resolveGrokHome(homeDir, options.grokHome ?? process.env.GROK_HOME);
 
   if (skillOnly && disownLegacy.length > 0) {
     fail("usage", `${cmdLabel}: --skill-only cannot be combined with --disown-legacy (MCP planning does not run)`);
@@ -522,6 +527,7 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
         scope,
         configPath,
         configBase,
+        grokHome,
         disownLegacy,
         rulesPath: paths.rulesPath,
       });
@@ -635,6 +641,7 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
       scope,
       configPath,
       configBase,
+      grokHome,
       disownLegacy,
       rulesPath: paths.rulesPath,
     });

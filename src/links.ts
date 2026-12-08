@@ -516,6 +516,8 @@ export function planLinkSync(
     plannedSkillSources?: Map<string, string>;
     /** XDG config base (`$XDG_CONFIG_HOME` or `~/.config`); defaults to `~/.config`. */
     configBase?: string;
+    /** Absolute Grok Build home (`$GROK_HOME` or `~/.grok`); defaults to `~/.grok`. */
+    grokHome?: string;
     /**
      * What rules links point at: the hub `AGENTS.md` by default, or the generated rules file
      * while this machine has machine instructions (ADR 0002), with the reason they are named by.
@@ -524,6 +526,7 @@ export function planLinkSync(
   },
 ): PlannedLinkOp[] {
   const configBase = opts.configBase ?? join(homeDir, ".config");
+  const grokHome = opts.grokHome ?? join(homeDir, ".grok");
   const plans: PlannedLinkOp[] = [];
   const hubRules = join(canonicalHubPath, "AGENTS.md");
   const canonicalRules = opts.rules?.src ?? hubRules;
@@ -539,7 +542,7 @@ export function planLinkSync(
 
   for (const target of LINK_TARGETS) {
     if (opts.activeTargets && !opts.activeTargets.has(target.targetId)) continue;
-    const rootDir = linkTargetRoot(target, homeDir, configBase);
+    const rootDir = linkTargetRoot(target, homeDir, configBase, grokHome);
     if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) continue;
 
     if (target.rulesRel && hasRules) {
@@ -618,7 +621,7 @@ export function planLinkSync(
     // the other.
     if (scoped) {
       const primary = recordedByPhysical.get(physicalPath(dup))!;
-      const owners = [resolveLinkTargetId(primary, homeDir, configBase), resolveLinkTargetId(dup, homeDir, configBase)]
+      const owners = [resolveLinkTargetId(primary, homeDir, configBase, grokHome), resolveLinkTargetId(dup, homeDir, configBase, grokHome)]
         .filter((o): o is AgentId => o !== null);
       if (owners.length === 0 || !owners.every((o) => opts.activeTargets!.has(o))) continue;
     }
@@ -696,8 +699,8 @@ export function planLinkSync(
     // longer desired. A record held by another desired spelling, or attributed to another target
     // (an excluded one included), stays where it is.
     if (recordedKey !== dst) {
-      const recordedOwner = resolveLinkTargetId(recordedKey, homeDir, configBase);
-      const dstOwner = resolveLinkTargetId(dst, homeDir, configBase);
+      const recordedOwner = resolveLinkTargetId(recordedKey, homeDir, configBase, grokHome);
+      const dstOwner = resolveLinkTargetId(dst, homeDir, configBase, grokHome);
       // Another desired spelling of the same link: move the record here only when this one is the
       // physical spelling and that one is not (both targets are in this run).
       const intoPhysical = desired.has(recordedKey) && symlinksIn(dst) < symlinksIn(recordedKey);
@@ -754,7 +757,7 @@ export function planLinkSync(
   for (const dst of Object.keys(state.links).sort()) {
     if (duplicateKeys.has(dst) || desired.has(dst) || desiredPhysical.has(physicalPath(dst))) continue;
     if (opts.activeTargets && opts.activeTargets.size < ALL_AGENTS.length) {
-      const ownerTarget = resolveLinkTargetId(dst, homeDir, configBase);
+      const ownerTarget = resolveLinkTargetId(dst, homeDir, configBase, grokHome);
       if (ownerTarget === null || !opts.activeTargets.has(ownerTarget)) continue;
     }
     plans.push(planPruneLinkOp(dst, state.links[dst]!));

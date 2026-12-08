@@ -11,8 +11,11 @@ import type { AgentId, McpServerSpec, McpTransport } from "./types.ts";
 
 export type LinkTargetDef = {
   readonly targetId: AgentId;
-  /** Root relative to HOME, or to the XDG config base (`$XDG_CONFIG_HOME` or `~/.config`). */
-  readonly base?: "home" | "config";
+  /**
+   * Root relative to HOME, the XDG config base (`$XDG_CONFIG_HOME` or `~/.config`), or Grok Build's
+   * home (`$GROK_HOME` or `~/.grok`).
+   */
+  readonly base?: "home" | "config" | "grok";
   readonly rootRel: string;
   readonly rulesRel: string | null;
   readonly skillsRel: string | null;
@@ -27,6 +30,8 @@ export const LINK_TARGETS: readonly LinkTargetDef[] = [
   // (anomalyco/opencode packages/util/src/global-roots.ts).
   { targetId: "opencode", base: "config", rootRel: "opencode", rulesRel: "AGENTS.md", skillsRel: "skills" },
   { targetId: "cursor", rootRel: ".cursor", rulesRel: "AGENTS.md", skillsRel: "skills" },
+  // Grok Build: $GROK_HOME (default ~/.grok). Home rules live under rules/*.md.
+  { targetId: "grok", base: "grok", rootRel: ".", rulesRel: "rules/AGENTS.md", skillsRel: "skills" },
 ] as const;
 
 /**
@@ -40,13 +45,29 @@ export function xdgConfigBase(homeDir: string, xdgConfigHome?: string): string {
   return join(homeDir, ".config");
 }
 
+/**
+ * Grok Build's home: `$GROK_HOME` when it is an absolute path, else `~/.grok`. A relative value is
+ * ignored (same rule as XDG config).
+ */
+export function resolveGrokHome(homeDir: string, grokHome?: string): string {
+  if (grokHome && isAbsolute(grokHome)) return grokHome;
+  return join(homeDir, ".grok");
+}
+
 /** Absolute root directory of a link target. */
-export function linkTargetRoot(target: LinkTargetDef, homeDir: string, configBase: string): string {
-  return join(target.base === "config" ? configBase : homeDir, target.rootRel);
+export function linkTargetRoot(
+  target: LinkTargetDef,
+  homeDir: string,
+  configBase: string,
+  grokHome: string = join(homeDir, ".grok"),
+): string {
+  if (target.base === "config") return join(configBase, target.rootRel);
+  if (target.base === "grok") return join(grokHome, target.rootRel);
+  return join(homeDir, target.rootRel);
 }
 
 /**
- * Determine which target owns a recorded link destination under the current HOME (OpenCode: under the current XDG config base), so a
+ * Determine which target owns a recorded link destination under the current HOME (OpenCode: under the current XDG config base; Grok: under `$GROK_HOME`), so a
  * scoped run never prunes an excluded target's links.
  *
  * Ownership is recognized only for an exact layout path: a target's rules file
@@ -61,9 +82,10 @@ export function resolveLinkTargetId(
   dstPath: string,
   homeDir: string,
   configBase: string = join(homeDir, ".config"),
+  grokHome: string = join(homeDir, ".grok"),
 ): AgentId | null {
   for (const target of LINK_TARGETS) {
-    const rootAbs = linkTargetRoot(target, homeDir, configBase);
+    const rootAbs = linkTargetRoot(target, homeDir, configBase, grokHome);
     if (target.rulesRel && dstPath === join(rootAbs, target.rulesRel)) return target.targetId;
     if (target.skillsRel) {
       const skillsAbs = join(rootAbs, target.skillsRel);
@@ -92,8 +114,8 @@ export type McpAdapterDef = {
   readonly legacyToCurrent?: (entry: unknown) => Record<string, unknown>;
   readonly defaultMode: number;
   readonly supportedTransports: readonly McpTransport[];
-  readonly rootDir: (homeDir: string, configBase: string) => string;
-  readonly configPath: (homeDir: string, configBase: string) => string;
+  readonly rootDir: (homeDir: string, configBase: string, grokHome?: string) => string;
+  readonly configPath: (homeDir: string, configBase: string, grokHome?: string) => string;
   readonly compile: (
     transport: McpTransport,
     spec: McpServerSpec,
@@ -134,6 +156,18 @@ export function normalizeCursorComparable(entry: unknown): Record<string, unknow
   if (Array.isArray(copy.args) && copy.args.length === 0) delete copy.args;
   if (isPlainObject(copy.env) && Object.keys(copy.env).length === 0) delete copy.env;
   if (isPlainObject(copy.headers) && Object.keys(copy.headers).length === 0) delete copy.headers;
+  return copy;
+}
+
+/** Comparable form for Grok Build `[mcp_servers.*]` entries (TOML; `${VAR}` expansion). */
+export function normalizeGrokComparable(entry: unknown): Record<string, unknown> {
+  if (!isPlainObject(entry)) return {};
+  const copy: Record<string, unknown> = { ...entry };
+  if (copy.command && copy.type === "stdio") delete copy.type;
+  if (Array.isArray(copy.args) && copy.args.length === 0) delete copy.args;
+  if (isPlainObject(copy.env) && Object.keys(copy.env).length === 0) delete copy.env;
+  if (isPlainObject(copy.headers) && Object.keys(copy.headers).length === 0) delete copy.headers;
+  if (copy.enabled === true) delete copy.enabled;
   return copy;
 }
 
@@ -408,18 +442,31 @@ export const MCP_ADAPTERS: readonly McpAdapterDef[] = [
     normalizeComparable: normalizeCodexComparable,
   },
   {
-    // RED stub for flyingrobots/agent-hub#98 — replaced in the green commit.
     id: "grok",
     label: "Grok Build",
     format: "toml",
     defaultMode: 0o600,
     supportedTransports: ["stdio", "http", "sse"],
-    rootDir: (homeDir) => join(homeDir, ".grok"),
-    configPath: (homeDir) => join(homeDir, ".grok", "config.toml"),
-    compile() {
-      throw new Error("not implemented: grok MCP compile");
+    rootDir: (homeDir, _configBase, grokHome) => resolveGrokHome(homeDir, grokHome),
+    configPath: (homeDir, _configBase, grokHome) => join(resolveGrokHome(homeDir, grokHome), "config.toml"),
+    compile(transport, rawSpec, serverName, sourceLabel) {
+      checkRefs(rawSpec, serverName, sourceLabel);
+      // Grok expands ${VAR} (and ${VAR:-default}) in command, args, env, url and headers.
+      const spec = mapSpecRefs(rawSpec, (name) => `\${${name}}`);
+      if (transport === "stdio") {
+        const out: Record<string, unknown> = { command: spec.command };
+        if (spec.args && spec.args.length > 0) out.args = spec.args;
+        if (spec.env && Object.keys(spec.env).length > 0) out.env = spec.env;
+        return out;
+      }
+      const out: Record<string, unknown> = {
+        type: transport,
+        url: spec.url,
+      };
+      if (spec.headers && Object.keys(spec.headers).length > 0) out.headers = spec.headers;
+      return out;
     },
-    normalizeComparable: () => ({}),
+    normalizeComparable: normalizeGrokComparable,
   },
   {
     id: "cursor",

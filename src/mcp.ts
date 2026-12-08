@@ -1087,12 +1087,12 @@ function planSingleMcpTarget(
   legacyV1: LegacyManifestV1 | null,
   disownSet: Set<string>,
   now: string,
-  opts: { adopt: boolean; force: boolean; configPath: string; configBase: string },
+  opts: { adopt: boolean; force: boolean; configPath: string; configBase: string; grokHome: string },
 ): PlannedMcpTarget | null {
-  const rootDir = adapter.rootDir(homeDir, opts.configBase);
+  const rootDir = adapter.rootDir(homeDir, opts.configBase, opts.grokHome);
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return null;
 
-  const configPath = adapter.configPath(homeDir, opts.configBase);
+  const configPath = adapter.configPath(homeDir, opts.configBase, opts.grokHome);
   const beforeSnapshot = captureFileSnapshot(configPath);
   if (beforeSnapshot.kind !== "absent" && beforeSnapshot.kind !== "file") {
     throw new Error(`mcp-sync: expected regular file at ${configPath}; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`);
@@ -1499,6 +1499,8 @@ export function planMcpSync(
     configPath?: string;
     /** XDG config base (`$XDG_CONFIG_HOME` or `~/.config`); defaults to `~/.config`. */
     configBase?: string;
+    /** Absolute Grok Build home (`$GROK_HOME` or `~/.grok`). */
+    grokHome?: string;
     disownLegacy: Array<{ agent: AgentId; name: string }>;
   },
 ): { targets: PlannedMcpTarget[]; globalOps: PlannedOp[]; warnings: PlaintextSecretWarning[] } {
@@ -1506,6 +1508,7 @@ export function planMcpSync(
   const servers = loadCanonicalServers(canonicalHubPath, opts.activeTargets, warnings, { execPath: defaultExecPath(homeDir) });
   const now = new Date().toISOString();
   const { disownByAgent, globalOps } = validateDisownRequests(opts.disownLegacy, legacyV1, servers);
+  const grokHome = opts.grokHome ?? join(homeDir, ".grok");
 
   const targets: PlannedMcpTarget[] = [];
   for (const adapter of MCP_ADAPTERS) {
@@ -1523,6 +1526,7 @@ export function planMcpSync(
         force: opts.force,
         configPath: opts.configPath ?? "~/.config/agent-hub/config.json",
         configBase: opts.configBase ?? join(homeDir, ".config"),
+        grokHome,
       },
     );
     if (plan) targets.push(plan);

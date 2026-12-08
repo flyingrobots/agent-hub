@@ -251,7 +251,7 @@ export function roundTripDiff(agent: AgentId, raw: unknown, d: Decompiled): stri
   } catch (err) {
     return [`compile: ${err instanceof Error ? err.message : String(err)}`];
   }
-  if (agent === "codex") {
+  if (agent === "codex" || agent === "grok") {
     // An entry the TOML editor cannot write back (nested tables in extra) is not lossless.
     try {
       renderCodexSection("server", compiled);
