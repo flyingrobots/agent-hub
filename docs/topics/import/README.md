@@ -13,7 +13,9 @@ sync-agents import --apply --adopt    # write the hub, then sync with --adopt
 sync-agents --check                   # exits 0: the agents already match the hub
 ```
 
-What `import` reads, for each installed agent (its root directory exists):
+What `import` reads, for each installed **importable** agent (its root directory exists). The
+importable set is Claude, Cursor, Codex, Antigravity and OpenCode. Grok Build is a sync target
+but not yet an import/`pull` source (flyingrobots/agent-hub#100); `--from grok` is refused.
 
 - **MCP servers** from the agent's own config (`~/.claude.json`, `~/.cursor/mcp.json`,
   `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, OpenCode's `mcp.servers`).

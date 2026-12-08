@@ -334,12 +334,14 @@ describe("Grok is not an import/pull source yet (Baker Street BS-agent-hub-99-r1
     ]) {
       const r = run(args, env);
       expect(r.exitCode).toBe(2);
-      expect(r.stderr).toMatch(/--from needs one of/);
-      expect(r.stderr).not.toMatch(/\bgrok\b/);
+      expect(r.stderr).toMatch(/--from needs one of antigravity, claude, codex, cursor, opencode/);
+      expect(r.stderr).toMatch(/got "grok"/);
     }
     const help = run(["import", "--help"], env);
     expect(help.exitCode).toBe(0);
-    expect(help.stdout + help.stderr).not.toMatch(/--from <agent>.*\bgrok\b/s);
+    const text = help.stdout + help.stderr;
+    expect(text).toMatch(/--from <agent>\s+Read only this agent: antigravity, claude, codex, cursor, opencode/);
+    expect(text).not.toMatch(/--from <agent>[^\n]*\bgrok\b/);
   });
 
   test("default import does not read an installed $GROK_HOME", () => {

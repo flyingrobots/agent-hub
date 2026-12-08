@@ -8,6 +8,18 @@ export const ALL_AGENTS: readonly AgentId[] = [
   "opencode",
 ];
 
+/**
+ * Agents that `import` / `pull` may read. Grok is a sync target (`ALL_AGENTS`) but not yet a
+ * first-class import source (flyingrobots/agent-hub#100).
+ */
+export const IMPORTABLE_AGENTS: readonly AgentId[] = [
+  "antigravity",
+  "claude",
+  "codex",
+  "cursor",
+  "opencode",
+];
+
 export type McpTransport = "stdio" | "http" | "sse";
 
 export type McpServerSpec = {

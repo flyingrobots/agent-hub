@@ -15,8 +15,9 @@ changes are called out under **Changed** with what to do.
   `$GROK_HOME/{commands,agents}/`, and MCP servers into `$GROK_HOME/config.toml` as
   `[mcp_servers.<name>]`. `$GROK_HOME` may be an absolute path; otherwise the root is `~/.grok`.
   Hub `${env:NAME}` compiles to Grok `${NAME}`; stdio, http and sse are supported. Project mode
-  and `import`/`pull` do not yet treat Grok as a first-class source beyond reading an installed
-  `$GROK_HOME` when present.
+  does not write Grok outputs. `import`/`pull` do not accept `grok` yet
+  (flyingrobots/agent-hub#100); `decompileEntry` still understands Grok's native shape for
+  compile symmetry.
 
 ## [0.3.0] - 2026-11-25
 

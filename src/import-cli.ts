@@ -21,7 +21,13 @@ import {
 import { mergeSpec, parseSpecSnippet } from "./mcp.ts";
 import type { OutputEvent, SchemaId } from "./output.ts";
 import { atomicWriteDurable, canonicalizeHubPath, isPlainObject, parseStrictJsonTargetFile, stableJson } from "./paths.ts";
-import { ALL_AGENTS, type AgentId, type McpServerSpec, type PlannedOp, type SyncOptions } from "./types.ts";
+import {
+  IMPORTABLE_AGENTS,
+  type AgentId,
+  type McpServerSpec,
+  type PlannedOp,
+  type SyncOptions,
+} from "./types.ts";
 
 export type ImportOptions = {
   hubDir: string;
@@ -143,7 +149,7 @@ function treeDigest(dir: string): string {
 }
 
 function chooseAgents(from?: AgentId): AgentId[] {
-  return from ? [from] : [...ALL_AGENTS];
+  return from ? [from] : [...IMPORTABLE_AGENTS];
 }
 
 /** A sync with --adopt after writing, so the agents' identical entries become owned. */
@@ -154,6 +160,7 @@ function adoptAfter(opts: ImportOptions, emit: ReturnType<typeof recorder>["emit
     homeDir: opts.homeDir,
     xdgConfigHome: opts.xdgConfigHome,
     xdgStateHome: opts.xdgStateHome,
+    grokHome: opts.grokHome,
     adopt: true,
   } as SyncOptions);
   // The sync's own lines, except its terminal one: this run ends with its own summary.
@@ -192,9 +199,9 @@ export function runImport(opts: ImportOptions): Run {
   if (!opts.only || opts.only === "mcp") {
     const installed = new Set<AgentId>();
     const native = new Map<AgentId, Map<string, unknown>>();
-    for (const agent of ALL_AGENTS) {
+    for (const agent of IMPORTABLE_AGENTS) {
       // Agents not being imported from count as installed (for disabling) but are not read, so
-      // a broken config elsewhere cannot block --from.
+      // a broken config elsewhere cannot block --from. Grok is omitted until #100.
       if (!chooseAgents(opts.from).includes(agent)) {
         if (existsSync(MCP_ADAPTER_BY_ID[agent].rootDir(home, configBase, grokHome))) installed.add(agent);
         continue;
@@ -535,7 +542,7 @@ with --apply, and writes nothing if any item is refused.
 
 Options:
       --dir <path>          Hub directory (as for sync-agents)
-      --from <agent>        Read only this agent: antigravity, claude, codex, cursor, grok, opencode
+      --from <agent>        Read only this agent: antigravity, claude, codex, cursor, opencode
       --only <kind>         Import only rules, skills or mcp
       --rewrite-secrets     Replace literals that look like credentials with \${env:NAME}
                             (only the variable names are printed)
@@ -572,8 +579,8 @@ export function parseSubcommand(cmd: "import" | "pull", argv: string[]): ParsedS
   const o: Record<string, unknown> = {};
   let item: string | undefined;
   const agentArg = (v: string | undefined): AgentId => {
-    if (!v || !ALL_AGENTS.includes(v as AgentId)) {
-      throw new Error(`--from needs one of ${ALL_AGENTS.join(", ")}${v ? ` (got "${v}")` : ""}`);
+    if (!v || !IMPORTABLE_AGENTS.includes(v as AgentId)) {
+      throw new Error(`--from needs one of ${IMPORTABLE_AGENTS.join(", ")}${v ? ` (got "${v}")` : ""}`);
     }
     return v as AgentId;
   };
