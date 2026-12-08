@@ -232,3 +232,7 @@ pull, commands and agents, JSON Lines output, and standalone binaries.
 [0.3.0]: https://github.com/flyingrobots/agent-hub/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/flyingrobots/agent-hub/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/flyingrobots/agent-hub/releases/tag/v0.1.0
+
+## Draft
+
+Tracking flyingrobots/agent-hub#98 (Grok Build target). Implementation follows.
