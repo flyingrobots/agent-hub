@@ -4,7 +4,8 @@ Contract ledger for [importing existing configuration](README.md).
 
 | ID | Requirement | Oracle | Level | Status | Test |
 | --- | --- | --- | --- | --- | --- |
-| IMP-RT-1 | Every native entry shape round-trips, for all five adapters | 2000 generated entries, empty diff | Unit | Implemented | `import.test.ts › property: every generated native entry decompiles and compiles back to an equal entry, for all five adapters` |
+| IMP-RT-1 | Every native entry shape round-trips, for all five importable adapters (Grok excluded until flyingrobots/agent-hub#100) | 2000 generated entries, empty diff | Unit | Implemented | `import.test.ts › property: every generated native entry decompiles and compiles back to an equal entry, for all five adapters` |
+| IMP-GROK-1 | `import`/`pull` refuse `--from grok`; default import does not read `$GROK_HOME` | Exit 2 on `--from grok`; no `mcp/from-grok` hub file after default import | Integration | Implemented | `import-cli.test.ts › import and pull refuse --from grok (flyingrobots/agent-hub#100)`, `import-cli.test.ts › default import does not read an installed $GROK_HOME` |
 | IMP-RT-2 | Native references come back as `${env:NAME}` | Deep equality | Unit | Implemented | `import.test.ts › native references come back as ${env:NAME}` |
 | IMP-RT-3 | A lossy entry is refused with field paths, for every adapter | Throws or a non-empty diff | Unit | Implemented | `import.test.ts › a lossy entry is refused with an exact field diff, for every adapter` |
 | IMP-EXT-1 | `extra` passes native fields through and refuses managed names | Deep equality; throws | Unit | Implemented | `import.test.ts › extra passes native fields through, and is refused when it names a field agent-hub manages` |

@@ -4,16 +4,18 @@
  * (plus its `extra` native fields) must give back an entry equal to the original. Nothing here
  * writes files; callers do, after the gates pass.
  */
-import { applyExtra, MCP_ADAPTER_BY_ID, managedKeys } from "./adapters.ts";
+import type { AgentAdapter } from "./agents/index.ts";
+import { WarpError } from "./errors.ts";
 import { ENV_NAME, detectPlaintextSecrets, rewriteEnvRefs, specFields } from "./env-refs.ts";
+import { managedKeys } from "./mcp-normalize.ts";
 import { mergeSpec } from "./mcp.ts";
 import { renderCodexSection } from "./toml-edit.ts";
 import { isPlainObject, stableJson } from "./paths.ts";
 import { ALL_AGENTS, type AgentId, type McpServerSpec, type McpTransport } from "./types.ts";
 
-export class ImportError extends Error {
+export class ImportError extends WarpError {
   constructor(message: string) {
-    super(message);
+    super("import", message);
     this.name = "ImportError";
   }
 }
@@ -24,14 +26,19 @@ export { managedKeys };
 
 /** Compile a spec for one agent and add its `extra` native fields, refusing managed names. */
 export function compileWithExtra(
-  agent: AgentId,
+  agent: AgentAdapter,
   transport: McpTransport,
   spec: McpServerSpec,
   extra: Record<string, unknown> = {},
   serverName = "server",
   sourceLabel = "import",
 ): Record<string, unknown> {
-  return applyExtra(agent, transport, MCP_ADAPTER_BY_ID[agent].compile(transport, spec, serverName, sourceLabel), extra, sourceLabel);
+  return agent.applyMcpExtra(
+    transport,
+    agent.compileMcp(transport, spec, serverName, sourceLabel),
+    extra,
+    sourceLabel,
+  );
 }
 
 const str = (v: unknown, where: string): string => {
@@ -57,12 +64,13 @@ const strRecord = (v: unknown, where: string): Record<string, string> => {
  * expanded by one that reads them differently).
  */
 function fromNative(agent: AgentId, value: string, where: string): string {
-  if (agent === "claude") {
+  // Claude and Grok Build expand ${VAR} in MCP string fields.
+  if (agent === "claude" || agent === "grok") {
     const out = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
       if (!ENV_NAME.test(name)) throw new ImportError(`${where}: a \${...} reference whose name is not a portable variable name`);
       return `\${env:${name}}`;
     });
-    if (/\$\{(?!env:)/.test(out)) throw new ImportError(`${where}: Claude-specific \${...} syntax cannot be imported`);
+    if (/\$\{(?!env:)/.test(out)) throw new ImportError(`${where}: ${agent === "grok" ? "Grok" : "Claude"}-specific \${...} syntax cannot be imported`);
     if (out.includes("{env:") && !/\$\{env:/.test(out)) throw new ImportError(`${where}: literal {env:...} text cannot be imported`);
     return out;
   }
@@ -206,6 +214,30 @@ export function decompileEntry(agent: AgentId, raw: unknown, where = `${agent} e
       }
       break;
     }
+    case "grok": {
+      // Same shape as Claude for stdio/http/sse; Grok's native TOML uses headers (not http_headers).
+      const t = e.type ?? (e.command !== undefined ? "stdio" : undefined);
+      if (t === "stdio" || (t === undefined && e.command !== undefined)) {
+        transport = "stdio";
+        spec.command = conv(str(e.command, `${where}.command`), `${where}.command`);
+        if (e.args !== undefined) {
+          const args = strArray(e.args, `${where}.args`);
+          if (args.length > 0) spec.args = args.map((a, i) => conv(a, `${where}.args[${i}]`));
+        }
+        if (e.env !== undefined) spec.env = convAll(strRecord(e.env, `${where}.env`), `${where}.env`);
+      } else if (t === "http" || t === "sse") {
+        transport = t;
+        spec.url = conv(str(e.url, `${where}.url`), `${where}.url`);
+        if (e.headers !== undefined) spec.headers = convAll(strRecord(e.headers, `${where}.headers`), `${where}.headers`);
+      } else if (e.url !== undefined) {
+        transport = "http";
+        spec.url = conv(str(e.url, `${where}.url`), `${where}.url`);
+        if (e.headers !== undefined) spec.headers = convAll(strRecord(e.headers, `${where}.headers`), `${where}.headers`);
+      } else {
+        throw new ImportError(`${where}: unsupported type ${JSON.stringify(e.type)}`);
+      }
+      break;
+    }
   }
   // An empty map carries nothing; every adapter's comparable form drops it too.
   if (spec.env && Object.keys(spec.env).length === 0) delete spec.env;
@@ -218,15 +250,14 @@ export function decompileEntry(agent: AgentId, raw: unknown, where = `${agent} e
 }
 
 /** Paths whose values differ between compile(decompile(raw)) and raw; empty when lossless. */
-export function roundTripDiff(agent: AgentId, raw: unknown, d: Decompiled): string[] {
-  const adapter = MCP_ADAPTER_BY_ID[agent];
+export function roundTripDiff(agent: AgentAdapter, raw: unknown, d: Decompiled): string[] {
   let compiled: Record<string, unknown>;
   try {
     compiled = compileWithExtra(agent, d.transport, d.spec, d.extra);
   } catch (err) {
     return [`compile: ${err instanceof Error ? err.message : String(err)}`];
   }
-  if (agent === "codex") {
+  if (agent.roundTripRequiresTomlWriteback()) {
     // An entry the TOML editor cannot write back (nested tables in extra) is not lossless.
     try {
       renderCodexSection("server", compiled);
@@ -234,8 +265,8 @@ export function roundTripDiff(agent: AgentId, raw: unknown, d: Decompiled): stri
       return [`config.toml: cannot be written back (${err instanceof Error ? err.message : String(err)})`];
     }
   }
-  const a = adapter.normalizeComparable(compiled);
-  const b = adapter.normalizeComparable(raw);
+  const a = agent.normalizeMcpEntry(compiled);
+  const b = agent.normalizeMcpEntry(raw);
   const diffs: string[] = [];
   const walk = (x: unknown, y: unknown, path: string) => {
     if (stableJson(x) === stableJson(y)) return;
@@ -305,27 +336,31 @@ export type AggregateResult = {
 export function aggregateServers(
   native: ReadonlyMap<AgentId, ReadonlyMap<string, unknown>>,
   installed: ReadonlySet<AgentId>,
+  agents: readonly AgentAdapter[],
 ): AggregateResult {
+  const byId = new Map(agents.map((a) => [a.id, a]));
   const servers = new Map<string, ServerDoc>();
   const refused: AggregateResult["refused"] = [];
   const names = [...new Set([...native.values()].flatMap((m) => [...m.keys()]))].sort();
   for (const name of names) {
     const per = new Map<AgentId, Decompiled>();
     let failed = false;
-    for (const agent of ALL_AGENTS) {
-      const raw = native.get(agent)?.get(name);
+    for (const agentId of ALL_AGENTS) {
+      const raw = native.get(agentId)?.get(name);
       if (raw === undefined) continue;
+      const adapter = byId.get(agentId);
+      if (!adapter) continue;
       try {
-        const d = decompileEntry(agent, raw, `${agent} mcp server "${name}"`);
-        const diff = roundTripDiff(agent, raw, d);
+        const d = decompileEntry(agentId, raw, `${agentId} mcp server "${name}"`);
+        const diff = roundTripDiff(adapter, raw, d);
         if (diff.length > 0) {
-          refused.push({ server: name, agent, reason: `not lossless: ${diff.join("; ")}` });
+          refused.push({ server: name, agent: agentId, reason: `not lossless: ${diff.join("; ")}` });
           failed = true;
           break;
         }
-        per.set(agent, d);
+        per.set(agentId, d);
       } catch (err) {
-        refused.push({ server: name, agent, reason: err instanceof Error ? err.message : String(err) });
+        refused.push({ server: name, agent: agentId, reason: err instanceof Error ? err.message : String(err) });
         failed = true;
         break;
       }

@@ -1,8 +1,11 @@
 /** `sync-agents exec` and `sync-agents secret` (Phase 5, flyingrobots/agent-hub#10). */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { createInstalled } from "./agents/index.ts";
 import { loadCanonicalServers, type VaultInvocation } from "./mcp.ts";
 import { writeEvents, type OutputEvent } from "./output.ts";
+import { createHostPorts } from "./ports/host.ts";
+import { ALL_AGENTS } from "./types.ts";
 import {
   addGrants,
   appendAudit,
@@ -199,7 +202,11 @@ export function runSecretCli(argv: string[], human: boolean, resolveHub: (dir: s
       case "grant": {
         const hub = resolveHub(a.dir);
         const invocations: VaultInvocation[] = [];
-        loadCanonicalServers(hub, undefined, undefined, { execPath: "/", invocations });
+        {
+          const host = createHostPorts();
+          const agents = createInstalled(host.paths, host.fs, ALL_AGENTS);
+          loadCanonicalServers(hub, agents, undefined, undefined, { execPath: "/", invocations });
+        }
         const mine = invocations.filter((v) => v.server === a.to && v.key === a.key);
         if (mine.length === 0) {
           emit(errorEvent("config", `sync-agents secret grant: mcp/${a.to} does not use \${vault:${a.key}} in ${hub}`));

@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { resolveLinkTargetId } from "./adapters.ts";
 import { atomicWriteDurable, canonicalizeHubPath, physicalPath } from "./paths.ts";
 import type { OwnershipStateV2, PlannedOp } from "./types.ts";
 

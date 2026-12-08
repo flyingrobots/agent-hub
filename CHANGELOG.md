@@ -8,6 +8,17 @@ changes are called out under **Changed** with what to do.
 
 ## [Unreleased]
 
+### Added
+
+- **Grok Build target** (`grok`, flyingrobots/agent-hub#98): sync rules to
+  `$GROK_HOME/rules/AGENTS.md`, skills to `$GROK_HOME/skills/<name>`, commands and agents under
+  `$GROK_HOME/{commands,agents}/`, and MCP servers into `$GROK_HOME/config.toml` as
+  `[mcp_servers.<name>]`. `$GROK_HOME` may be an absolute path; otherwise the root is `~/.grok`.
+  Hub `${env:NAME}` compiles to Grok `${NAME}`; stdio, http and sse are supported. Project mode
+  does not write Grok outputs. `import`/`pull` do not accept `grok` yet
+  (flyingrobots/agent-hub#100); `decompileEntry` still understands Grok's native shape for
+  compile symmetry.
+
 ## [0.3.0] - 2026-11-25
 
 Machine instructions: per-machine additions to the hub's `AGENTS.md`. Nothing changes on a
@@ -232,3 +243,4 @@ pull, commands and agents, JSON Lines output, and standalone binaries.
 [0.3.0]: https://github.com/flyingrobots/agent-hub/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/flyingrobots/agent-hub/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/flyingrobots/agent-hub/releases/tag/v0.1.0
+

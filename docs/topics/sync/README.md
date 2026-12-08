@@ -56,13 +56,15 @@ point at the same place. `sync-agents --print-dir --human` prints the resolved h
 | `codex` | `~/.codex/AGENTS.md` | `~/.codex/skills/<name>` | `~/.codex/config.toml` (`[mcp_servers.*]`) |
 | `antigravity` | `~/.gemini/GEMINI.md` and `~/.gemini/config/AGENTS.md` | `~/.gemini/skills/<name>` | `~/.gemini/config/mcp_config.json` (`mcpServers`) |
 | `cursor` | `~/.cursor/AGENTS.md` | `~/.cursor/skills/<name>` | `~/.cursor/mcp.json` (`mcpServers`) |
+| `grok` | `<gh>/rules/AGENTS.md` | `<gh>/skills/<name>` | `<gh>/config.toml` (`[mcp_servers.*]`) |
 | `opencode` | `<oc>/AGENTS.md` | `<oc>/skills/<name>` | `<oc>/opencode.json` (`mcp.servers`) |
 
 A target is synced only when its root directory (`~/.claude`, `~/.codex`, `~/.gemini`,
-`~/.cursor`, `<oc>`) exists. `<oc>` is `${XDG_CONFIG_HOME:-~/.config}/opencode`, where OpenCode itself reads its global config. Antigravity's `~/.gemini/config/AGENTS.md` link and
+`~/.cursor`, `<gh>`, `<oc>`) exists. `<oc>` is `${XDG_CONFIG_HOME:-~/.config}/opencode`, where OpenCode itself reads its global config. `<gh>` is `$GROK_HOME` when that variable is an absolute path, otherwise `~/.grok`. Antigravity's `~/.gemini/config/AGENTS.md` link and
 its MCP config additionally need `~/.gemini/config`. Cursor reads global rules from its settings, so the
 effect of `~/.cursor/AGENTS.md` is unverified. Gemini CLI's `~/.gemini/settings.json` is not a
-target.
+target. Grok Build also discovers skills under `~/.agents/skills/` on its own; the managed
+`<gh>/skills/<name>` links still give agent-hub ownership and a first-class copy under `$GROK_HOME`.
 
 Rules and skills are symlinks into the hub. MCP servers are compiled per target; see
 [MCP servers](../mcp/README.md).
@@ -147,11 +149,13 @@ A run never plans changes for an excluded target or domain:
 
 A link is attributed to a target only when its path is exactly that target's rules file or a
 direct child of its skills directory under the current `HOME` (for OpenCode, under the current
-XDG config base). A scoped run keeps any record it cannot attribute, such as one written under a
-different `HOME` or `XDG_CONFIG_HOME`.
+XDG config base; for Grok Build, under the current `$GROK_HOME`). A scoped run keeps any record
+it cannot attribute, such as one written under a different `HOME`, `XDG_CONFIG_HOME` or
+`$GROK_HOME`.
 
-`XDG_CONFIG_HOME` is used only when it is an absolute path, as the XDG spec requires. Ownership
-is decided by physical location, not spelling: a link or MCP entry recorded under one spelling of
+`XDG_CONFIG_HOME` and `$GROK_HOME` are used only when they are absolute paths (relative values
+are ignored). Ownership is decided by physical location, not spelling: a link or MCP entry
+recorded under one spelling of
 a directory (a symlinked `~/.config`, a `HOME` reached through a symlink) is recognized under any
 other, so switching between such spellings causes no conflict, duplicate or prune. A sync
 stores each record it plans under the spelling of that run (`rekey-link-record`,

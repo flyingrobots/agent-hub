@@ -179,7 +179,8 @@ describe("Phase 1 follow-ups (flyingrobots/agent-hub#3)", () => {
   test("the compiled server map has no entry for an inactive agent", () => {
     const { hub } = sandbox();
     server(hub, "alpha", { command: "/bin/alpha" });
-    const map = loadCanonicalServers(hub, new Set(["claude"] as const));
+    const { testAgents } = require("./_agents-fixture.ts") as typeof import("./_agents-fixture.ts");
+    const map = loadCanonicalServers(hub, testAgents(), new Set(["claude"] as const));
     const perAgent = map.get("alpha")!;
     expect(Object.keys(perAgent)).toEqual(["claude"]);
   });

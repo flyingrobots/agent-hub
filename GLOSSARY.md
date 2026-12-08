@@ -12,7 +12,7 @@ The one directory a person edits, holding the instructions, skills, MCP server d
 _Avoid_: canonical directory, agents dir, dotfiles
 
 **Agent**:
-An AI coding application a person runs: Claude Code, Codex, Antigravity, Cursor or OpenCode.
+An AI coding application a person runs: Claude Code, Codex, Antigravity, Cursor, Grok Build or OpenCode.
 _Avoid_: tool, client, adapter
 
 **Target**:

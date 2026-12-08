@@ -44,7 +44,7 @@ Rules:
   `"http"` (streamable HTTP) or `"sse"`. `args` and `env` are invalid on a remote server;
   `headers` is invalid on stdio.
 - **Overrides.** The spec for a target is the base `mcp`, then inline `overrides.<target>`, then
-  `<hub>/mcp/<server>/<target>/mcp.json`, each layered on the last. Override keys are the five
+  `<hub>/mcp/<server>/<target>/mcp.json`, each layered on the last. Override keys are the six
   target names. A `gemini` key or directory fails with a message to rename it `antigravity`.
 - **Family switching.** An override that switches between stdio and remote drops the inherited
   fields of the other family (`command`/`args`/`env` versus `url`/`headers`).
@@ -90,6 +90,7 @@ override, to sync the rest:
 | Target | `command` | `args` | `env` | `url` | `headers` |
 | --- | --- | --- | --- | --- | --- |
 | `claude` | `${NAME}` | `${NAME}` | `${NAME}` | `${NAME}` | `${NAME}` |
+| `grok` | `${NAME}` | `${NAME}` | `${NAME}` | `${NAME}` | `${NAME}` |
 | `cursor` | `${env:NAME}` | `${env:NAME}` | `${env:NAME}` | `${env:NAME}` | `${env:NAME}` |
 | `opencode` | `{env:NAME}` | `{env:NAME}` | `{env:NAME}` | `{env:NAME}` | `{env:NAME}` |
 | `codex` | refused | refused | only `K = "${env:K}"`, compiled to `env_vars = ["K"]` | refused | only `Authorization: "Bearer ${env:X}"` (`bearer_token_env_var = "X"`) or a whole value `"${env:X}"` (`env_http_headers`) |
@@ -101,6 +102,8 @@ Limits worth knowing:
   `headers` it reads some credential variables (its own `ANTHROPIC_*` keys, cloud and proxy
   tokens) as empty instead of expanding them. Use a name of your own, such as
   `EXAMPLE_TOKEN`.
+- Grok Build documents `${VAR}` (and `${VAR:-default}`) expansion in `command`, `args`, `env`,
+  `url` and `headers` at load time. agent-hub writes `${NAME}` only (no default clause).
 - An unset variable expands to empty in OpenCode, and is left as written in Claude Code (which
   warns in `claude mcp list`). In Codex, an unset `env_vars` name is simply not passed to the
   server, an unset `env_http_headers` variable drops that header, and an unset
@@ -183,11 +186,13 @@ a field that does not exist is accepted silently.
 | `codex` | `~/.codex/config.toml` `[mcp_servers.<name>]` | `command`, `args?`, `env?` | `url`, `http_headers?` | refused | `0600` |
 | `antigravity` | `~/.gemini/config/mcp_config.json` `mcpServers` | `{command, args?, env?, disabled: false}` | `{serverUrl, headers?, disabled: false}` | refused | `0644` |
 | `cursor` | `~/.cursor/mcp.json` `mcpServers` | `{type: "stdio", command, args?, env?}` | `{url, headers?}` | `{url, headers?}` | `0600` |
+| `grok` | `$GROK_HOME/config.toml` (default `~/.grok`) `[mcp_servers.<name>]` | `command`, `args?`, `env?` | `{type: "http", url, headers?}` | `{type: "sse", url, headers?}` | `0600` |
 | `opencode` | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json` `mcp.servers` | `{type: "local", command: [cmd, ...args], environment?}` | `{type: "remote", url, headers?}` | same as http | `0600` |
 
 An existing file keeps its mode. Keys outside the MCP map, and servers agent-hub does not manage,
 are preserved. A target's MCP config is planned only when its MCP root exists: `~/.claude`,
-`~/.codex`, `~/.gemini/config`, `~/.cursor` or `${XDG_CONFIG_HOME:-~/.config}/opencode`.
+`~/.codex`, `~/.gemini/config`, `~/.cursor`, `$GROK_HOME` (default `~/.grok`) or
+`${XDG_CONFIG_HOME:-~/.config}/opencode`.
 
 OpenCode entries use its current layout, `mcp.servers.<name>` (see its schema at
 `https://opencode.ai/config.json`). Everything else under `mcp`, such as `mcp.timeout`, is kept.

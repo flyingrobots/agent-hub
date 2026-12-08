@@ -7,7 +7,12 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { LINK_TARGETS, linkTargetRoot, MCP_ADAPTER_BY_ID, xdgConfigBase } from "./adapters.ts";
+import { xdgConfigBase } from "./adapters.ts";
+import {
+  createInstalled,
+  detectInstalled,
+  type AgentAdapter,
+} from "./agents/index.ts";
 import { runSync } from "./cli.ts";
 import { detectPlaintextSecrets } from "./env-refs.ts";
 import {
@@ -20,14 +25,27 @@ import {
 } from "./import.ts";
 import { mergeSpec, parseSpecSnippet } from "./mcp.ts";
 import type { OutputEvent, SchemaId } from "./output.ts";
-import { atomicWriteDurable, canonicalizeHubPath, isPlainObject, parseStrictJsonTargetFile, stableJson } from "./paths.ts";
-import { ALL_AGENTS, type AgentId, type McpServerSpec, type PlannedOp, type SyncOptions } from "./types.ts";
+import { atomicWriteDurable, canonicalizeHubPath, isPlainObject, stableJson } from "./paths.ts";
+import { createHostPorts } from "./ports/host.ts";
+import { HostJsonCodec } from "./ports/json-codec.ts";
+import { SyncRunPolicy } from "./sync-policy.ts";
+import {
+  ALL_AGENTS,
+  IMPORTABLE_AGENTS,
+  type AgentId,
+  type McpServerSpec,
+  type PlannedOp,
+  type SyncOptions,
+} from "./types.ts";
 
 export type ImportOptions = {
   hubDir: string;
   homeDir?: string;
   xdgConfigHome?: string;
   xdgStateHome?: string;
+  /** Injected paths (tests); production resolves from home / XDG / GROK_HOME at the host edge. */
+  paths?: import("./ports/agent-paths.ts").AgentPathsPort;
+  fs?: import("./ports/file-system.ts").FileSystemPort;
   from?: AgentId;
   only?: "rules" | "skills" | "mcp";
   rewriteSecrets?: boolean;
@@ -78,28 +96,25 @@ function recorder(onEvent?: (e: OutputEvent) => void) {
   return { events, emit, op, conflict, applied };
 }
 
-/** Every server an agent's config holds now, or null when the agent is not installed. */
-export function readNativeMcp(agent: AgentId, homeDir: string, configBase: string): Map<string, unknown> | null {
-  const adapter = MCP_ADAPTER_BY_ID[agent];
-  if (!existsSync(adapter.rootDir(homeDir, configBase))) return null;
-  const path = adapter.configPath(homeDir, configBase);
+/** Every server an agent's config holds now, or null when the agent has no MCP root. */
+export function readNativeMcp(agent: AgentAdapter): Map<string, unknown> | null {
+  const root = agent.mcpInstallRoot();
+  if (!root || !existsSync(root) || !statSync(root).isDirectory()) return null;
+  const path = agent.mcpConfigPath();
+  if (!path) return null;
   const out = new Map<string, unknown>();
   if (!existsSync(path)) return out;
-  let map: unknown;
-  if (adapter.format === "toml") {
-    map = (Bun.TOML.parse(readFileSync(path, "utf8")) as Record<string, unknown>).mcp_servers;
-  } else {
-    const doc = parseStrictJsonTargetFile(path) as Record<string, unknown>;
-    const root = doc?.[adapter.rootKey!];
-    map = adapter.nestedKey && isPlainObject(root) ? (root as Record<string, unknown>)[adapter.nestedKey] : root;
-  }
-  if (isPlainObject(map)) for (const [k, v] of Object.entries(map)) out.set(k, v);
+  const load = agent.loadMcpFile(path, agent.mcpOptOutHint("~/.config/agent-hub/config.json"));
+  for (const [k, v] of Object.entries(load.existingMap)) out.set(k, v);
   return out;
 }
 
 function hubServerDoc(hub: string, name: string): Record<string, unknown> | null {
   const p = join(hub, "mcp", name, "mcp.json");
-  return existsSync(p) ? (JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>) : null;
+  if (!existsSync(p)) return null;
+  const raw = readFileSync(p, "utf8");
+  const doc = new HostJsonCodec().parse(raw);
+  return isPlainObject(doc) ? doc : null;
 }
 
 function writeHubServer(hub: string, name: string, doc: unknown): string {
@@ -137,19 +152,23 @@ function treeDigest(dir: string): string {
 }
 
 function chooseAgents(from?: AgentId): AgentId[] {
-  return from ? [from] : [...ALL_AGENTS];
+  return from ? [from] : [...IMPORTABLE_AGENTS];
 }
 
 /** A sync with --adopt after writing, so the agents' identical entries become owned. */
 /** Run the adopting sync; its exit code and how many conflicts it reported. */
 function adoptAfter(opts: ImportOptions, emit: ReturnType<typeof recorder>["emit"]): { exit: number; conflicts: number } {
-  const res = runSync({
+  const syncOpts: SyncOptions = {
     hubDir: opts.hubDir,
     homeDir: opts.homeDir,
     xdgConfigHome: opts.xdgConfigHome,
     xdgStateHome: opts.xdgStateHome,
+    paths: opts.paths,
+    fs: opts.fs,
+    policy: SyncRunPolicy.fromFlags({ adopt: true }),
     adopt: true,
-  } as SyncOptions);
+  };
+  const res = runSync(syncOpts);
   // The sync's own lines, except its terminal one: this run ends with its own summary.
   for (const e of res.events) {
     if (e.id === "agent_hub.summary") continue;
@@ -162,6 +181,15 @@ export function runImport(opts: ImportOptions): Run {
   const r = recorder(opts.onEvent);
   const home = opts.homeDir ?? homedir();
   const configBase = xdgConfigBase(home, opts.xdgConfigHome);
+  const host = createHostPorts({
+    homeDir: home,
+    xdgConfigHome: opts.xdgConfigHome,
+    grokHomeEnv: process.env.GROK_HOME,
+    paths: opts.paths,
+    fs: opts.fs,
+  });
+  const allAgents = createInstalled(host.paths, host.fs, ALL_AGENTS);
+  const agentsById = new Map(allAgents.map((a) => [a.id, a]));
   const hub = canonicalizeHubPath(opts.hubDir, home, process.cwd());
   const phase = opts.apply ? "sync" : "plan";
   // Item lines wait until the run knows whether it will write: a refused run reports them as
@@ -185,38 +213,41 @@ export function runImport(opts: ImportOptions): Run {
   if (!opts.only || opts.only === "mcp") {
     const installed = new Set<AgentId>();
     const native = new Map<AgentId, Map<string, unknown>>();
-    for (const agent of ALL_AGENTS) {
+    const detected = new Set(detectInstalled(host.paths, host.fs));
+    for (const agentId of IMPORTABLE_AGENTS) {
+      const adapter = agentsById.get(agentId);
+      if (!adapter) continue;
       // Agents not being imported from count as installed (for disabling) but are not read, so
-      // a broken config elsewhere cannot block --from.
-      if (!chooseAgents(opts.from).includes(agent)) {
-        if (existsSync(MCP_ADAPTER_BY_ID[agent].rootDir(home, configBase))) installed.add(agent);
+      // a broken config elsewhere cannot block --from. Grok is omitted until #100.
+      if (!chooseAgents(opts.from).includes(agentId)) {
+        if (detected.has(agentId)) installed.add(agentId);
         continue;
       }
       let m: Map<string, unknown> | null;
       try {
-        m = readNativeMcp(agent, home, configBase);
+        m = readNativeMcp(adapter);
       } catch (err) {
-        r.conflict(`cannot read ${agent}'s MCP config: ${err instanceof Error ? err.message : String(err)}`, "fix the file, or import --from another agent");
+        r.conflict(`cannot read ${agentId}'s MCP config: ${err instanceof Error ? err.message : String(err)}`, "fix the file, or import --from another agent");
         refusals++;
         continue;
       }
       if (m === null) continue;
-      installed.add(agent);
-      if (!chooseAgents(opts.from).includes(agent)) continue;
+      installed.add(agentId);
+      if (!chooseAgents(opts.from).includes(agentId)) continue;
       // Servers already in the hub are synced, not imported; a name that is not a valid hub
       // directory name (path separators, "..") is refused, never used as a path.
       for (const name of [...m.keys()]) {
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..")) {
-          r.conflict(`${agent} mcp server ${JSON.stringify(name.slice(0, 80))} has a name that is not a valid hub server name; not importing it`, "rename it in the agent's config");
+          r.conflict(`${agentId} mcp server ${JSON.stringify(name.slice(0, 80))} has a name that is not a valid hub server name; not importing it`, "rename it in the agent's config");
           refusals++;
           m.delete(name);
           continue;
         }
         if (existsSync(join(hub, "mcp", name))) m.delete(name);
       }
-      if (m.size > 0) native.set(agent, m);
+      if (m.size > 0) native.set(agentId, m);
     }
-    const agg = aggregateServers(native, installed);
+    const agg = aggregateServers(native, installed, allAgents);
     for (const ref of agg.refused) {
       r.conflict(`mcp server "${ref.server}" from ${ref.agent} cannot be imported: ${ref.reason}`, "edit the entry, or exclude that agent with --from");
       refusals++;
@@ -281,12 +312,16 @@ export function runImport(opts: ImportOptions): Run {
     const hubRules = join(hub, "AGENTS.md");
     if (!existsSync(hubRules)) {
       const found = new Map<string, string[]>();
-      for (const t of LINK_TARGETS) {
-        if (!chooseAgents(opts.from).includes(t.targetId as AgentId) || !t.rulesRel) continue;
-        const p = join(linkTargetRoot(t, home, configBase), t.rulesRel);
-        if (!existsSync(p) || lstatSync(p).isSymbolicLink() || !statSync(p).isFile()) continue;
-        const text = readFileSync(p, "utf8");
-        found.set(text, [...(found.get(text) ?? []), p]);
+      for (const agentId of chooseAgents(opts.from)) {
+        const adapter = agentsById.get(agentId);
+        if (!adapter) continue;
+        for (const layout of adapter.linkRoots()) {
+          if (!layout.rulesRel) continue;
+          const p = join(layout.root, layout.rulesRel);
+          if (!existsSync(p) || lstatSync(p).isSymbolicLink() || !statSync(p).isFile()) continue;
+          const text = readFileSync(p, "utf8");
+          found.set(text, [...(found.get(text) ?? []), p]);
+        }
       }
       if (found.size > 1) {
         r.conflict(`the agents' rules files differ (${[...found.values()].flat().join(", ")}); not importing rules`, "make them identical, or import --from one agent");
@@ -315,15 +350,19 @@ export function runImport(opts: ImportOptions): Run {
   const skillSources: string[] = [];
   if (!opts.only || opts.only === "skills") {
     const byName = new Map<string, Array<{ dir: string; digest: string }>>();
-    for (const t of LINK_TARGETS) {
-      if (!chooseAgents(opts.from).includes(t.targetId as AgentId) || !t.skillsRel) continue;
-      const root = join(linkTargetRoot(t, home, configBase), t.skillsRel);
-      if (!existsSync(root) || lstatSync(root).isSymbolicLink()) continue;
-      for (const name of readdirSync(root).sort()) {
-        const dir = join(root, name);
-        if (lstatSync(dir).isSymbolicLink() || !statSync(dir).isDirectory() || !existsSync(join(dir, "SKILL.md"))) continue;
-        if (existsSync(join(hub, "skills", name))) continue;
-        byName.set(name, [...(byName.get(name) ?? []), { dir, digest: treeDigest(dir) }]);
+    for (const agentId of chooseAgents(opts.from)) {
+      const adapter = agentsById.get(agentId);
+      if (!adapter) continue;
+      for (const layout of adapter.linkRoots()) {
+        if (!layout.skillsRel) continue;
+        const root = join(layout.root, layout.skillsRel);
+        if (!existsSync(root) || lstatSync(root).isSymbolicLink()) continue;
+        for (const name of readdirSync(root).sort()) {
+          const dir = join(root, name);
+          if (lstatSync(dir).isSymbolicLink() || !statSync(dir).isDirectory() || !existsSync(join(dir, "SKILL.md"))) continue;
+          if (existsSync(join(hub, "skills", name))) continue;
+          byName.set(name, [...(byName.get(name) ?? []), { dir, digest: treeDigest(dir) }]);
+        }
       }
     }
     for (const [name, copies] of [...byName.entries()].sort(([a], [b]) => a.localeCompare(b))) {
@@ -351,7 +390,18 @@ export function runImport(opts: ImportOptions): Run {
 
   // Skill sources are checked (unsafe symlinks, bad SKILL.md) before anything is written.
   if (skillSources.length > 0) {
-    const check = runSync({ hubDir: hub, homeDir: home, xdgConfigHome: opts.xdgConfigHome, xdgStateHome: opts.xdgStateHome, skillSources, skillOnly: true, dryRun: true } as SyncOptions);
+    const check = runSync({
+      hubDir: hub,
+      homeDir: home,
+      xdgConfigHome: opts.xdgConfigHome,
+      xdgStateHome: opts.xdgStateHome,
+      paths: opts.paths,
+      fs: opts.fs,
+      skillSources,
+      policy: SyncRunPolicy.fromFlags({ skillOnly: true, dryRun: true }),
+      skillOnly: true,
+      dryRun: true,
+    });
     if (check.exitCode !== 0) {
       for (const e of check.events) if (e.id === "agent_hub.error" || e.id === "agent_hub.conflict") r.conflict(`a skill cannot be imported: ${e.message}`);
       refusals++;
@@ -372,7 +422,17 @@ export function runImport(opts: ImportOptions): Run {
 
   for (const w of writes) w();
   if (skillSources.length > 0) {
-    const res = runSync({ hubDir: hub, homeDir: home, xdgConfigHome: opts.xdgConfigHome, xdgStateHome: opts.xdgStateHome, skillSources, skillOnly: true } as SyncOptions);
+    const res = runSync({
+      hubDir: hub,
+      homeDir: home,
+      xdgConfigHome: opts.xdgConfigHome,
+      xdgStateHome: opts.xdgStateHome,
+      paths: opts.paths,
+      fs: opts.fs,
+      skillSources,
+      policy: SyncRunPolicy.fromFlags({ skillOnly: true }),
+      skillOnly: true,
+    });
     for (const e of res.events) if (e.id !== "agent_hub.summary") r.emit(e.stream, e.id, e.message, e.data);
     if (res.exitCode !== 0) {
       r.emit("stderr", "agent_hub.error", "sync-agents: installing imported skills failed; see above", { code: "apply" });
@@ -399,7 +459,16 @@ export function runImport(opts: ImportOptions): Run {
 export function runPull(opts: PullOptions): Run {
   const r = recorder(opts.onEvent);
   const home = opts.homeDir ?? homedir();
-  const configBase = xdgConfigBase(home, opts.xdgConfigHome);
+  const host = createHostPorts({
+    homeDir: home,
+    xdgConfigHome: opts.xdgConfigHome,
+    grokHomeEnv: process.env.GROK_HOME,
+    paths: opts.paths,
+    fs: opts.fs,
+  });
+  const allAgents = createInstalled(host.paths, host.fs, ALL_AGENTS);
+  const agentsById = new Map(allAgents.map((a) => [a.id, a]));
+  const fromAgent = agentsById.get(opts.from);
   const hub = canonicalizeHubPath(opts.hubDir, home, process.cwd());
   const phase = opts.apply ? "sync" : "plan";
   const { kind, name } = opts.item;
@@ -412,7 +481,8 @@ export function runPull(opts: PullOptions): Run {
   let write: () => void;
   let dest: string;
   if (kind === "mcp") {
-    const native = readNativeMcp(opts.from, home, configBase);
+    if (!fromAgent) return fail(`${opts.from} is not a known agent`);
+    const native = readNativeMcp(fromAgent);
     if (native === null) return fail(`${opts.from} is not installed here`);
     const raw = native.get(name);
     if (raw === undefined) return fail(`${opts.from} has no MCP server "${name}"`);
@@ -422,7 +492,7 @@ export function runPull(opts: PullOptions): Run {
     } catch (err) {
       return fail(err instanceof Error ? err.message : String(err));
     }
-    const diff = roundTripDiff(opts.from, raw, d);
+    const diff = roundTripDiff(fromAgent, raw, d);
     if (diff.length > 0) return fail(`${opts.from} mcp server "${name}" is not lossless: ${diff.join("; ")}`, "edit the entry so the canonical form can carry it");
     const existing = hubServerDoc(hub, name);
     let doc: { mcp: Record<string, unknown>; overrides?: Record<string, unknown> };
@@ -467,9 +537,10 @@ export function runPull(opts: PullOptions): Run {
     dest = join(hub, "mcp", name, "mcp.json");
     write = () => void writeHubServer(hub, name, doc);
   } else {
-    const t = LINK_TARGETS.find((x) => x.targetId === opts.from && x.skillsRel);
-    if (!t) return fail(`${opts.from} has no skills directory`);
-    const dir = join(linkTargetRoot(t, home, configBase), t.skillsRel!, name);
+    if (!fromAgent) return fail(`${opts.from} is not a known agent`);
+    const skillsLayout = fromAgent.linkRoots().find((l) => l.skillsRel);
+    if (!skillsLayout?.skillsRel) return fail(`${opts.from} has no skills directory`);
+    const dir = join(skillsLayout.root, skillsLayout.skillsRel, name);
     if (!existsSync(dir) || lstatSync(dir).isSymbolicLink() || !existsSync(join(dir, "SKILL.md"))) {
       return fail(`${opts.from} has no skill directory "${name}" of its own`);
     }
@@ -482,7 +553,17 @@ export function runPull(opts: PullOptions): Run {
       return fail(`skills/${name} is already in the hub and differs from ${opts.from}'s copy`);
     }
     write = () => {
-      const res = runSync({ hubDir: hub, homeDir: home, xdgConfigHome: opts.xdgConfigHome, xdgStateHome: opts.xdgStateHome, skillSources: [dir], skillOnly: true } as SyncOptions);
+      const res = runSync({
+        hubDir: hub,
+        homeDir: home,
+        xdgConfigHome: opts.xdgConfigHome,
+        xdgStateHome: opts.xdgStateHome,
+        paths: opts.paths,
+        fs: opts.fs,
+        skillSources: [dir],
+        policy: SyncRunPolicy.fromFlags({ skillOnly: true }),
+        skillOnly: true,
+      });
       for (const e of res.events) if (e.id !== "agent_hub.summary") r.emit(e.stream, e.id, e.message, e.data);
       if (res.exitCode !== 0) throw new Error(`installing skills/${name} failed`);
     };
@@ -564,8 +645,8 @@ export function parseSubcommand(cmd: "import" | "pull", argv: string[]): ParsedS
   const o: Record<string, unknown> = {};
   let item: string | undefined;
   const agentArg = (v: string | undefined): AgentId => {
-    if (!v || !ALL_AGENTS.includes(v as AgentId)) {
-      throw new Error(`--from needs one of ${ALL_AGENTS.join(", ")}${v ? ` (got "${v}")` : ""}`);
+    if (!v || !IMPORTABLE_AGENTS.includes(v as AgentId)) {
+      throw new Error(`--from needs one of ${IMPORTABLE_AGENTS.join(", ")}${v ? ` (got "${v}")` : ""}`);
     }
     return v as AgentId;
   };

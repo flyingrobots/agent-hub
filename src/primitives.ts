@@ -5,9 +5,10 @@
  * at the top level; anything one agent alone understands goes under `targets.<agent>`. Generated
  * files are owned by digest, like MCP entries: created, updated, adopted, pruned, or refused.
  */
-import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
+import type { AgentAdapter } from "./agents/index.ts";
+import { WarpError } from "./errors.ts";
 import {
   atomicWriteDurable,
   captureFileSnapshot,
@@ -17,6 +18,8 @@ import {
   sha256Hex,
   snapshotsEqual,
 } from "./paths.ts";
+import { SystemClock } from "./ports/clock.ts";
+import { NodeRandom, randomHex } from "./ports/random.ts";
 import { applyStateDelta, clearJournal, saveOwnershipState, writeJournal } from "./state.ts";
 import type {
   AgentId,
@@ -31,48 +34,15 @@ import type {
 } from "./types.ts";
 
 type Kind = "command" | "agent";
-type Format = "md" | "md-body" | "toml";
-
-/** Where each agent reads user-scope commands and agents (null: not supported or deprecated). */
-type PrimitiveTarget = {
-  agent: AgentId;
-  root: (home: string, configBase: string) => string;
-  commands: { dir: string; format: Format } | null;
-  agents: { dir: string; format: Format } | null;
-};
-
-export const PRIMITIVE_TARGETS: readonly PrimitiveTarget[] = [
-  {
-    agent: "claude",
-    root: (h) => join(h, ".claude"),
-    commands: { dir: "commands", format: "md" },
-    agents: { dir: "agents", format: "md" },
-  },
-  {
-    agent: "opencode",
-    root: (_h, c) => join(c, "opencode"),
-    commands: { dir: "commands", format: "md" },
-    agents: { dir: "agents", format: "md" },
-  },
-  {
-    // Cursor commands are plain Markdown (no frontmatter); its agents take name/description.
-    agent: "cursor",
-    root: (h) => join(h, ".cursor"),
-    commands: { dir: "commands", format: "md-body" },
-    agents: { dir: "agents", format: "md" },
-  },
-  {
-    // ~/.codex/prompts is deprecated in favour of skills; Codex agents are TOML.
-    agent: "codex",
-    root: (h) => join(h, ".codex"),
-    commands: null,
-    agents: { dir: "agents", format: "toml" },
-  },
-] as const;
 
 const NAME = /^[a-z0-9][a-z0-9-]*$/;
 
-export class PrimitiveError extends Error {}
+export class PrimitiveError extends WarpError {
+  constructor(message: string) {
+    super("primitive", message);
+    this.name = "PrimitiveError";
+  }
+}
 
 type Source = { kind: Kind; name: string; path: string; front: Record<string, unknown>; body: string };
 
@@ -107,7 +77,7 @@ const PORTABLE: Record<Kind, string[]> = {
   command: ["description", "argument-hint", "targets"],
   agent: ["description", "model", "targets"],
 };
-const TARGETABLE = new Set<AgentId>(["claude", "opencode", "cursor", "codex"]);
+const TARGETABLE = new Set<AgentId>(["claude", "opencode", "cursor", "codex", "grok"]);
 
 /** Refuse anything that would mean different things to different agents. */
 function validate(src: Source): void {
@@ -142,67 +112,32 @@ function validate(src: Source): void {
   const targets = src.front.targets;
   if (targets !== undefined) {
     if (!isPlainObject(targets)) throw new PrimitiveError(`${where}: targets must map agent names to frontmatter`);
-    for (const [agent, extra] of Object.entries(targets)) {
-      if (!TARGETABLE.has(agent as AgentId)) throw new PrimitiveError(`${where}: targets.${agent} is not an agent that receives ${src.kind}s`);
-      if (!isPlainObject(extra)) throw new PrimitiveError(`${where}: targets.${agent} must be a mapping`);
-      if (agent === "cursor" && src.kind === "command" && Object.keys(extra).length > 0) {
-        throw new PrimitiveError(`${where}: Cursor commands are plain Markdown and take no frontmatter (targets.cursor)`);
+    for (const [agentId, extra] of Object.entries(targets)) {
+      if (!TARGETABLE.has(agentId as AgentId)) {
+        throw new PrimitiveError(`${where}: targets.${agentId} is not an agent that receives ${src.kind}s`);
       }
+      if (!isPlainObject(extra)) throw new PrimitiveError(`${where}: targets.${agentId} must be a mapping`);
+      // Cursor commands refuse extras via acceptsPrimitiveExtra on the adapter; checked when agents are known.
     }
   }
 }
 
-function yamlFront(obj: Record<string, unknown>): string {
-  return Object.keys(obj).length === 0 ? "" : `---\n${Bun.YAML.stringify(obj, null, 2).trimEnd()}\n---\n`;
-}
-
-/** A TOML basic string: JSON's escapes, plus DEL, which TOML forbids raw. */
-function tomlString(v: string): string {
-  return JSON.stringify(v).replace(/\u007f/g, "\\u007F");
-}
-const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/;
-
-/** The file one agent receives for one source. */
-function render(src: Source, t: PrimitiveTarget, format: Format): string {
-  const extra = ((src.front.targets as Record<string, Record<string, unknown>> | undefined)?.[t.agent] ?? {}) as Record<string, unknown>;
-  const desc = src.front.description as string | undefined;
-  if (format === "md-body") return src.body;
-  if (format === "toml") {
-    const lines = [`name = ${tomlString(src.name)}`, `description = ${tomlString(desc ?? "")}`, `developer_instructions = ${tomlString(src.body)}`];
-    for (const [k, v] of Object.entries(extra).sort(([a], [b]) => a.localeCompare(b))) {
-      const where = `agents/${src.name}.md: targets.codex.${k}`;
-      if (["name", "description", "developer_instructions"].includes(k)) throw new PrimitiveError(`${where} is written by sync-agents itself`);
-      const key = TOML_BARE_KEY.test(k) ? k : tomlString(k);
-      if (k.length === 0) throw new PrimitiveError(`agents/${src.name}.md: targets.codex has an empty key`);
-      if (typeof v === "string") lines.push(`${key} = ${tomlString(v)}`);
-      else if (typeof v === "boolean") lines.push(`${key} = ${String(v)}`);
-      else if (typeof v === "number" && Number.isSafeInteger(v)) lines.push(`${key} = ${String(v)}`);
-      else if (typeof v === "number" && Number.isFinite(v)) lines.push(`${key} = ${String(v).includes(".") || String(v).includes("e") ? String(v) : `${v}.0`}`);
-      else throw new PrimitiveError(`${where} must be a string, a boolean, or a finite number within 64-bit range`);
+function assertPrimitiveExtras(
+  src: Source,
+  agents: readonly AgentAdapter[],
+): void {
+  const targets = src.front.targets;
+  if (targets === undefined || !isPlainObject(targets)) return;
+  const where = `${src.kind}s/${src.name}.md`;
+  for (const [agentId, extra] of Object.entries(targets)) {
+    if (!isPlainObject(extra) || Object.keys(extra).length === 0) continue;
+    const agent = agents.find((a) => a.id === agentId);
+    if (agent && !agent.acceptsPrimitiveExtra(src.kind)) {
+      throw new PrimitiveError(
+        `${where}: ${agent.label} ${src.kind}s take no frontmatter (targets.${agentId})`,
+      );
     }
-    const toml = `${lines.join("\n")}\n`;
-    try {
-      Bun.TOML.parse(toml);
-    } catch (err) {
-      throw new PrimitiveError(`agents/${src.name}.md: the Codex TOML would not parse (${err instanceof Error ? err.message : String(err)})`);
-    }
-    return toml;
   }
-  const front: Record<string, unknown> = {};
-  if (src.kind === "command") {
-    if (desc !== undefined) front.description = desc;
-    if (t.agent === "claude" && src.front["argument-hint"] !== undefined) front["argument-hint"] = src.front["argument-hint"];
-  } else if (t.agent === "opencode") {
-    // OpenCode names agents by file and defaults a new one to a primary agent.
-    front.description = desc;
-    front.mode = "subagent";
-  } else {
-    front.name = src.name;
-    front.description = desc;
-    if (t.agent === "claude" && src.front.model === "inherit") front.model = "inherit";
-  }
-  Object.assign(front, extra);
-  return `${yamlFront(front)}${src.body}`;
 }
 
 export type DesiredFile = { dst: string; content: string; kind: Kind; agent: AgentId; source: string };
@@ -210,9 +145,8 @@ export type DesiredFile = { dst: string; content: string; kind: Kind; agent: Age
 /** Every file the hub's commands and agents produce for the active, installed agents. */
 export function desiredPrimitiveFiles(
   hub: string,
-  home: string,
-  configBase: string,
   active: ReadonlySet<AgentId>,
+  agents: readonly AgentAdapter[],
 ): DesiredFile[] {
   const sources: Source[] = [];
   for (const kind of ["command", "agent"] as const) {
@@ -223,6 +157,7 @@ export function desiredPrimitiveFiles(
       if (!statSync(join(dir, f)).isFile()) continue;
       const src = parseSource(kind, join(dir, f), f.slice(0, -3));
       validate(src);
+      assertPrimitiveExtras(src, agents);
       sources.push(src);
     }
   }
@@ -256,27 +191,35 @@ export function desiredPrimitiveFiles(
       throw new PrimitiveError(`cannot resolve ${dir} for ${dst}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`);
     }
   };
-  for (const t of PRIMITIVE_TARGETS) {
-    if (!active.has(t.agent) || !existsSync(t.root(home, configBase))) continue;
+  for (const agent of agents) {
+    if (!active.has(agent.id) || !existsSync(agent.root)) continue;
     for (const src of sources) {
-      const where = src.kind === "command" ? t.commands : t.agents;
-      if (!where) continue;
-      const ext = where.format === "toml" ? "toml" : "md";
-      const dst = join(t.root(home, configBase), where.dir, `${src.name}.${ext}`);
+      const dst = agent.primitiveDestination(src.kind, src.name);
+      if (!dst) continue;
       const phys = physical(dst);
       if (phys === hubReal || phys.startsWith(`${hubReal}${sep}`)) {
-        throw new PrimitiveError(`${dst} resolves into the hub (${phys}); a symlinked ${t.agent} ${where.dir} directory would overwrite the hub's own files. Make ${dirname(dst)} a real directory`);
+        throw new PrimitiveError(`${dst} resolves into the hub (${phys}); a symlinked ${agent.id} ${src.kind}s directory would overwrite the hub's own files. Make ${dirname(dst)} a real directory`);
       }
       const other = seen.get(phys);
       if (other !== undefined) {
-        throw new PrimitiveError(`${dst} and ${other} are the same file (${phys}): two agents' ${where.dir} directories are linked, and each needs its own format. Make one of them a real directory`);
+        throw new PrimitiveError(`${dst} and ${other} are the same file (${phys}): two agents' ${src.kind}s directories are linked, and each needs its own format. Make one of them a real directory`);
       }
       seen.set(phys, dst);
+      let content: string;
+      try {
+        const rendered = agent.renderPrimitive(src.kind, src.name, src.front, src.body);
+        if (rendered === null) continue;
+        content = rendered;
+      } catch (err) {
+        throw err instanceof PrimitiveError
+          ? err
+          : new PrimitiveError(err instanceof Error ? err.message : String(err));
+      }
       out.push({
         dst,
-        content: render(src, t, where.format),
+        content,
         kind: src.kind,
-        agent: t.agent,
+        agent: agent.id,
         source: src.path,
       });
     }
@@ -284,13 +227,12 @@ export function desiredPrimitiveFiles(
   return out;
 }
 
-/** The agent whose primitives directory holds dst, under the current HOME and config base. */
-export function primitiveOwner(dst: string, home: string, configBase: string): AgentId | null {
-  for (const t of PRIMITIVE_TARGETS) {
-    for (const where of [t.commands, t.agents]) {
-      if (!where) continue;
-      const dir = join(t.root(home, configBase), where.dir);
-      if (dst.startsWith(`${dir}${sep}`) && !dst.slice(dir.length + 1).includes(sep)) return t.agent;
+/** The agent whose primitives directory holds dst. */
+export function primitiveOwner(dst: string, agents: readonly AgentAdapter[]): AgentId | null {
+  for (const agent of agents) {
+    for (const dir of [agent.commandsDir(), agent.agentsDir()]) {
+      if (!dir) continue;
+      if (dst.startsWith(`${dir}${sep}`) && !dst.slice(dir.length + 1).includes(sep)) return agent.id;
     }
   }
   return null;
@@ -312,14 +254,13 @@ const MODE = 0o644;
 /** Plan every generated file against the ledger and what is on disk. */
 export function planPrimitives(
   hub: string,
-  home: string,
-  configBase: string,
   state: OwnershipStateV2,
   active: ReadonlySet<AgentId>,
+  agents: readonly AgentAdapter[],
   flags: { adopt: boolean; force: boolean },
 ): PlannedFileOp[] {
   const plans: PlannedFileOp[] = [];
-  const desired = desiredPrimitiveFiles(hub, home, configBase, active);
+  const desired = desiredPrimitiveFiles(hub, active, agents);
   const desiredDst = new Set(desired.map((d) => d.dst));
   const mk = (
     action: PlannedFileOp["action"],
@@ -383,7 +324,7 @@ export function planPrimitives(
 
   for (const [dst, rec] of Object.entries(state.files).sort(([a], [b]) => (a < b ? -1 : 1))) {
     if (desiredDst.has(dst)) continue;
-    const owner = primitiveOwner(dst, home, configBase);
+    const owner = primitiveOwner(dst, agents);
     if (owner === null || !active.has(owner)) continue;
     const before = captureFileSnapshot(dst);
     const d = { dst, kind: rec.kind };
@@ -411,7 +352,9 @@ export function applyFileOp(
   hooks?: ApplyHooks,
 ): OwnershipStateV2 {
   if (plan.op.status !== "change") return state;
-  const now = new Date().toISOString();
+  const clock = new SystemClock();
+  const random = new NodeRandom();
+  const now = clock.nowIso();
   const basis: OwnershipBasis = plan.basis === "managed" ? "created" : plan.basis;
   const record = (digest: string): ManagedFileRecord => ({ kind: plan.kind, digest, basis, updatedAt: now });
   const live = captureFileSnapshot(plan.dst);
@@ -438,7 +381,7 @@ export function applyFileOp(
     : { kind: "file-delete", destination: plan.dst };
   const journal: PendingJournalRecord = {
     version: 1,
-    opId: `file-${Date.now()}-${randomBytes(4).toString("hex")}`,
+    opId: `file-${clock.nowMs()}-${randomHex(random, 4)}`,
     hubPath,
     expectedStateGeneration: state.generation,
     targetStateGeneration: state.generation + 1,

@@ -6,6 +6,7 @@ Contract ledger for [commands and agents](README.md).
 | --- | --- | --- | --- | --- | --- |
 | PRIM-CMD-1 | A command syncs to every agent with a commands directory, in its own shape; zero churn | File contents; `--check` 0; no sync ops on re-run | E2E | Implemented | `primitives.test.ts › a command syncs to every agent with a commands directory, in each agent's own shape` |
 | PRIM-AGT-1 | An agent syncs to Claude, OpenCode (subagent), Cursor and Codex (TOML) | Parsed frontmatter / TOML | E2E | Implemented | `primitives.test.ts › an agent definition syncs to Claude, OpenCode (as a subagent), Cursor and Codex (TOML)` |
+| PRIM-GROK-1 | Hub commands and agents sync to Grok Build as Markdown under `$GROK_HOME` | File contents; ledger owns the command path | E2E | Implemented | `grok-target.test.ts › hub commands and agents sync to Grok as Markdown` |
 | PRIM-SKIP-1 | An agent without its root directory is skipped | Nothing created | E2E | Implemented | `primitives.test.ts › an agent whose root directory does not exist is skipped` |
 | PRIM-REF-1 | Incompatible frontmatter or body fails closed; nothing written | Exit 1 naming the field; no files | E2E | Implemented | `primitives.test.ts › incompatible frontmatter or body fails closed, and nothing is written` |
 | PRIM-TGT-1 | `targets.<agent>` reaches that agent only | File contents | E2E | Implemented | `primitives.test.ts › targets.<agent> adds frontmatter for that agent only` |

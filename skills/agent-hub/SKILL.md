@@ -1,17 +1,17 @@
 ---
 name: agent-hub
-description: Manage local AI coding agent configuration through a canonical agents hub directory (default ~/.agents/) and the sync-agents CLI. Use whenever the user asks to install, update, create, or remove an agent skill; add, override, disable, or remove an MCP server; edit global agent instructions; or sync/check drift across Claude Code, Codex, Antigravity, Cursor, and OpenCode.
+description: Manage local AI coding agent configuration through a canonical agents hub directory (default ~/.agents/) and the sync-agents CLI. Use whenever the user asks to install, update, create, or remove an agent skill; add, override, disable, or remove an MCP server; edit global agent instructions; or sync/check drift across Claude Code, Codex, Antigravity, Cursor, Grok Build, and OpenCode.
 ---
 
 # Agent Hub (`sync-agents`)
 
-Shared configuration for local AI coding agents lives in a canonical hub directory (default **`~/.agents/`**, configurable via `--dir`, `$AGENTS_DIR`, or `~/.config/agent-hub/config.json`) and is synchronized across **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, and **Cursor** (global Cursor rules unverified/experimental) by running **`sync-agents`**.
+Shared configuration for local AI coding agents lives in a canonical hub directory (default **`~/.agents/`**, configurable via `--dir`, `$AGENTS_DIR`, or `~/.config/agent-hub/config.json`) and is synchronized across **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Grok Build**, and **Cursor** (global Cursor rules unverified/experimental) by running **`sync-agents`**.
 
 > **Note:** **Gemini CLI** (`~/.gemini/settings.json`) is not currently supported by the MCP compiler. The `antigravity` adapter targets Antigravity's `~/.gemini/config/mcp_config.json`.
 
 Run `sync-agents --print-dir --human` to confirm the canonical resolved hub path.
 
-**Bringing existing configuration in.** When a user already has MCP servers, rules or skills in their agents, run `sync-agents import` first (it only plans), show the user what it would import and what it refuses, then `sync-agents import --apply --adopt` with their agreement. After a user adds a server with an agent's own tool (`claude mcp add`), use `sync-agents pull --from <agent> mcp/<name> --apply` rather than editing the hub by hand. Never pass `--rewrite-secrets` without telling the user which variables they will need to set.
+**Bringing existing configuration in.** When a user already has MCP servers, rules or skills in their agents, run `sync-agents import` first (it only plans), show the user what it would import and what it refuses, then `sync-agents import --apply --adopt` with their agreement. After a user adds a server with an agent's own tool (`claude mcp add`), use `sync-agents pull --from <agent> mcp/<name> --apply` rather than editing the hub by hand. Never pass `--rewrite-secrets` without telling the user which variables they will need to set. Import/`pull` accept `antigravity`, `claude`, `codex`, `cursor` and `opencode` only; Grok Build syncs as a target but is not an import source yet (flyingrobots/agent-hub#100).
 
 **Commands and agents.** To share a slash command or a subagent, write `<hub>/commands/<name>.md` or `<hub>/agents/<name>.md` (name in `^[a-z0-9][a-z0-9-]*$`) and run `sync-agents`. Use only `description` and `argument-hint` (commands) or `description` and `model: inherit` (agents) at the top level, `$ARGUMENTS` rather than `$1`, and put anything tool- or model-specific under `targets.<agent>`; a refusal names the field to move.
 
@@ -24,9 +24,9 @@ Run `sync-agents --print-dir --human` to confirm the canonical resolved hub path
 ## Golden Rule
 
 1. **Always edit inside the canonical hub (`~/.agents/`)** — never edit per-agent synced targets directly:
-   - Instructions symlinks: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.gemini/config/AGENTS.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/AGENTS.md`, `~/.cursor/AGENTS.md` *(unverified)*
-   - Per-skill symlinks: `~/.claude/skills/<name>`, `~/.codex/skills/<name>`, `~/.gemini/skills/<name>`, `${XDG_CONFIG_HOME:-~/.config}/opencode/skills/<name>`, `~/.cursor/skills/<name>`
-   - Compiled MCP entries: `~/.gemini/config/mcp_config.json` (`antigravity`), `mcpServers` in `~/.claude.json` (`claude`), `[mcp_servers.*]` in `~/.codex/config.toml` (`codex`), `mcpServers` in `~/.cursor/mcp.json` (`cursor`), `mcp.servers` in `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json` (`opencode`). A `mcp-migrate-layout` line in a plan moves an entry agent-hub wrote in OpenCode's old `mcp.<name>` layout; a conflict over an old-layout entry is not resolved by `--force` or `--adopt` — tell the user, and offer to exclude `opencode:mcp`
+  - Instructions symlinks: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.gemini/config/AGENTS.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/AGENTS.md`, `~/.cursor/AGENTS.md` *(unverified)*, `$GROK_HOME/rules/AGENTS.md` (default `~/.grok`)
+  - Per-skill symlinks: `~/.claude/skills/<name>`, `~/.codex/skills/<name>`, `~/.gemini/skills/<name>`, `${XDG_CONFIG_HOME:-~/.config}/opencode/skills/<name>`, `~/.cursor/skills/<name>`, `$GROK_HOME/skills/<name>`
+  - Compiled MCP entries: `~/.gemini/config/mcp_config.json` (`antigravity`), `mcpServers` in `~/.claude.json` (`claude`), `[mcp_servers.*]` in `~/.codex/config.toml` (`codex`), `mcpServers` in `~/.cursor/mcp.json` (`cursor`), `[mcp_servers.*]` in `$GROK_HOME/config.toml` (`grok`), `mcp.servers` in `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json` (`opencode`). A `mcp-migrate-layout` line in a plan moves an entry agent-hub wrote in OpenCode's old `mcp.<name>` layout; a conflict over an old-layout entry is not resolved by `--force` or `--adopt` — tell the user, and offer to exclude `opencode:mcp`
 2. **Always finish with `sync-agents` and verify with `sync-agents --check`.**
 
 ---
@@ -111,11 +111,12 @@ Adapter transport support:
 - `codex`: `stdio`, `http` (rejects active `sse` unless disabled or overridden)
 - `antigravity`: `stdio`, `http` (`serverUrl`) (rejects active `sse` unless disabled or overridden)
 - `cursor`: `stdio`, `http`, `sse`
+- `grok`: `stdio`, `http`, `sse` (`${env:NAME}` compiles to `${NAME}`)
 - `opencode`: `stdio` (`type: "local"`), `http`, `sse` (`type: "remote"`)
 
 > **Tip:** Prefer absolute paths for `"command"` so GUI and non-login shells resolve binaries reliably.
 
-**Per-agent overrides** (`antigravity`, `claude`, `codex`, `cursor`, `opencode`) apply in precedence order:
+**Per-agent overrides** (`antigravity`, `claude`, `codex`, `cursor`, `grok`, `opencode`) apply in precedence order:
 1. Base `mcp` in `<hub>/mcp/<name>/mcp.json`
 2. Inline `"overrides": { "<agent>": { ... } }` in `<hub>/mcp/<name>/mcp.json`
 3. Dedicated `<hub>/mcp/<name>/<agent>/mcp.json`
@@ -154,7 +155,7 @@ Edit `<hub>/AGENTS.md` directly. Run `sync-agents --check` to confirm all manage
 `AGENTS.md` / `.claude/skills/<name>` symlinks, recording ownership in `.agents/sync.lock.json`.
 Commit the lockfile with the outputs; `--project --check` then passes in any clone.
 
-- It never touches the user's home configs; Antigravity is not written in project mode.
+- It never touches the user's home configs; Antigravity and Grok Build are not written in project mode.
 - A conflict (unmanaged or edited output) writes nothing: `--adopt` takes identical bytes,
   `--force` rewrites a file it wrote that was edited since.
 - An invalid lockfile entry fails closed; after a lockfile merge conflict, run `--project --relock`.
@@ -167,7 +168,7 @@ Commit the lockfile with the outputs; `--project --check` then passes in any clo
 | --- | --- |
 | `sync-agents` | Recover any pending journal (Phase 0), preflight-plan (Phase 1), and apply (Phase 2) |
 | `sync-agents --dir <path>` | Target a different canonical hub directory (normalized to real absolute path) |
-| `sync-agents --targets <csv>` | Restrict sync/check/dry-run/explain to specific selector(s): a target (`antigravity`, `claude`, `codex`, `cursor`, `opencode`) or `<target>:mcp` / `<target>:links`; excluded targets are never pruned. An explicit `--targets` list replaces `disabledTargets` for that run |
+| `sync-agents --targets <csv>` | Restrict sync/check/dry-run/explain to specific selector(s): a target (`antigravity`, `claude`, `codex`, `cursor`, `grok`, `opencode`) or `<target>:mcp` / `<target>:links`; excluded targets are never pruned. An explicit `--targets` list replaces `disabledTargets` for that run |
 | `sync-agents --explain` | Show observed state, intended state, ownership basis, reason, and next step (read-only) |
 | `sync-agents --human` | Print prose instead of JSON Lines (any command) |
 | `sync-agents --schema` | Print the JSON Schema of every output message type |
@@ -182,7 +183,7 @@ Commit the lockfile with the outputs; `--project --check` then passes in any clo
 
 ### Scoping and opting out of targets
 
-- **Selectors:** a target name (`antigravity`, `claude`, `codex`, `cursor`, `opencode`) means both of its domains; `<name>:mcp` means only its MCP config file; `<name>:links` means only its rules and skill symlinks.
+- **Selectors:** a target name (`antigravity`, `claude`, `codex`, `cursor`, `grok`, `opencode`) means both of its domains; `<name>:mcp` means only its MCP config file; `<name>:links` means only its rules and skill symlinks.
 - **`disabledTargets`** lives in `${XDG_CONFIG_HOME:-~/.config}/agent-hub/config.json` as an array of selectors: `{ "disabledTargets": ["cursor", "opencode:mcp"] }`. An unknown selector or non-array value makes every run exit `1`.
 - **`--targets <csv>`** / **`--targets=<csv>`** picks selectors for one run (sync, `--check`, `--dry-run`, `--explain`); an unknown selector exits `2`. Give it once; a repeated `--targets` exits `2`. It **replaces** `disabledTargets` for that run.
 - **Excluded targets are never planned.** What agent-hub placed there earlier stays; hub removals stop reaching them until the target is active again. (Phase 0 recovery still finishes agent-hub's own interrupted write on any target.) `--check` covers active targets plus any pending recovery journal. When a user asks to stop syncing a tool, add it to `disabledTargets`; do not delete its links or entries unless they ask for that too.

@@ -7,8 +7,10 @@ import {
   roundTripDiff,
 } from "../src/import.ts";
 import type { AgentId } from "../src/types.ts";
+import { testAgent, testAgents } from "./_agents-fixture.ts";
 
 const AGENTS: AgentId[] = ["antigravity", "claude", "codex", "cursor", "opencode"];
+const adapters = testAgents();
 
 // Native entries each agent writes for itself, per its documented shape.
 function nativeGenerator(seed: number) {
@@ -67,6 +69,20 @@ function nativeGenerator(seed: number) {
       case "antigravity":
         if (remote) return { serverUrl: url(), ...(Object.keys(headers).length ? { headers } : {}), disabled: false };
         return { command: word(), ...(rnd() < 0.5 ? { args: ["a"] } : {}), ...(Object.keys(env).length ? { env } : {}), disabled: false };
+      case "grok":
+        // Out of import property suite until flyingrobots/agent-hub#98 green; keep the switch exhaustive.
+        if (remote) {
+          return {
+            type: pick(["http", "sse"]),
+            url: url(),
+            ...(Object.keys(headers).length ? { headers } : {}),
+          };
+        }
+        return {
+          command: word(),
+          ...(rnd() < 0.5 ? { args: ["a"] } : {}),
+          ...(Object.keys(env).length ? { env } : {}),
+        };
     }
   };
 }
@@ -79,7 +95,7 @@ describe("import: decompile and the round-trip gate (flyingrobots/agent-hub#7)",
       for (const agent of AGENTS) {
         const raw = gen(agent);
         const d = decompileEntry(agent, raw);
-        expect(roundTripDiff(agent, raw, d)).toEqual([]);
+        expect(roundTripDiff(testAgent(agent), raw, d)).toEqual([]);
         n++;
       }
     }
@@ -107,7 +123,7 @@ describe("import: decompile and the round-trip gate (flyingrobots/agent-hub#7)",
     for (const [agent, raw] of lossy) {
       let diff: string[];
       try {
-        diff = roundTripDiff(agent, raw, decompileEntry(agent, raw));
+        diff = roundTripDiff(testAgent(agent), raw, decompileEntry(agent, raw));
       } catch (err) {
         expect(String(err)).toMatch(/import|reference|env/);
         continue;
@@ -118,9 +134,12 @@ describe("import: decompile and the round-trip gate (flyingrobots/agent-hub#7)",
   });
 
   test("extra passes native fields through, and is refused when it names a field agent-hub manages", () => {
-    expect(compileWithExtra("codex", "stdio", { command: "x" }, { startup_timeout_sec: 20 })).toEqual({ command: "x", startup_timeout_sec: 20 });
-    expect(() => compileWithExtra("claude", "stdio", { command: "x" }, { command: "y" })).toThrow(/extra.*command/);
-    expect(() => compileWithExtra("codex", "http", { url: "https://h" }, { bearer_token_env_var: "X" })).toThrow(/extra/);
+    expect(compileWithExtra(testAgent("codex"), "stdio", { command: "x" }, { startup_timeout_sec: 20 })).toEqual({
+      command: "x",
+      startup_timeout_sec: 20,
+    });
+    expect(() => compileWithExtra(testAgent("claude"), "stdio", { command: "x" }, { command: "y" })).toThrow(/extra.*command/);
+    expect(() => compileWithExtra(testAgent("codex"), "http", { url: "https://h" }, { bearer_token_env_var: "X" })).toThrow(/extra/);
   });
 });
 
@@ -133,6 +152,7 @@ describe("import: aggregation (flyingrobots/agent-hub#7)", () => {
         ["codex", new Map([["gh", { command: "/bin/gh", env: { MODE: "b" } }]])],
       ]),
       new Set<AgentId>(["claude", "cursor", "codex", "opencode"]),
+      adapters,
     );
     expect(docs.refused).toEqual([]);
     expect(docs.servers.get("gh")).toEqual({
@@ -151,8 +171,8 @@ describe("import: aggregation (flyingrobots/agent-hub#7)", () => {
       ["cursor", new Map([["t", { type: "stdio", command: "t" }], ["s", { url: "https://h" }]])],
     ]);
     const installed = new Set<AgentId>(["claude", "cursor"]);
-    const ja = JSON.stringify([...aggregateServers(a, installed).servers]);
-    const jb = JSON.stringify([...aggregateServers(b, installed).servers]);
+    const ja = JSON.stringify([...aggregateServers(a, installed, adapters).servers]);
+    const jb = JSON.stringify([...aggregateServers(b, installed, adapters).servers]);
     expect(ja).toBe(jb);
   });
 
@@ -163,6 +183,7 @@ describe("import: aggregation (flyingrobots/agent-hub#7)", () => {
         ["antigravity", new Map([["s", { command: "x", disabled: true }]])],
       ]),
       new Set<AgentId>(["claude", "antigravity"]),
+      adapters,
     );
     expect(docs.servers.has("s")).toBe(false);
     expect(docs.refused.map((r) => r.server)).toEqual(["s"]);

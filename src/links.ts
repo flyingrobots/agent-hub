@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -11,8 +10,12 @@ import {
   symlinkSync,
   unlinkSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { LINK_TARGETS, linkTargetRoot, resolveLinkTargetId } from "./adapters.ts";
+import { dirname, join, sep } from "node:path";
+import type { AgentAdapter, AgentLinkRoot } from "./agents/index.ts";
+import type { ClockPort } from "./ports/clock.ts";
+import { SystemClock } from "./ports/clock.ts";
+import type { RandomPort } from "./ports/random.ts";
+import { NodeRandom, randomHex } from "./ports/random.ts";
 import {
   physicalPath,
   captureSymlinkOrAbsentSnapshot,
@@ -40,7 +43,21 @@ import type {
   TargetSnapshot,
 } from "./types.ts";
 
-export { LINK_TARGETS };
+/** Exact-layout ownership for scoped prune/rekey (see former resolveLinkTargetId). */
+function resolveLinkOwnerId(
+  dstPath: string,
+  linkTargets: readonly { targetId: AgentId; layout: AgentLinkRoot }[],
+): AgentId | null {
+  for (const { targetId, layout } of linkTargets) {
+    if (layout.rulesRel && dstPath === join(layout.root, layout.rulesRel)) return targetId;
+    if (layout.skillsRel) {
+      const skillsAbs = join(layout.root, layout.skillsRel);
+      const name = dstPath.startsWith(`${skillsAbs}${sep}`) ? dstPath.slice(skillsAbs.length + 1) : "";
+      if (name.length > 0 && !name.includes(sep)) return targetId;
+    }
+  }
+  return null;
+}
 
 export type LinkActionKind =
   | "keep"
@@ -516,6 +533,8 @@ export function planLinkSync(
     plannedSkillSources?: Map<string, string>;
     /** XDG config base (`$XDG_CONFIG_HOME` or `~/.config`); defaults to `~/.config`. */
     configBase?: string;
+    /** Installed agent adapters for this run (paths already fixed on each adapter). */
+    agents: readonly AgentAdapter[];
     /**
      * What rules links point at: the hub `AGENTS.md` by default, or the generated rules file
      * while this machine has machine instructions (ADR 0002), with the reason they are named by.
@@ -524,6 +543,17 @@ export function planLinkSync(
   },
 ): PlannedLinkOp[] {
   const configBase = opts.configBase ?? join(homeDir, ".config");
+  // Every installed agent's layouts — needed so scoped runs still attribute excluded targets'
+  // records and never rekey or drop-duplicate them.
+  const linkTargets: { targetId: AgentId; layout: AgentLinkRoot }[] = [];
+  for (const agent of opts.agents) {
+    for (const layout of agent.linkRoots()) {
+      linkTargets.push({ targetId: agent.id, layout });
+    }
+  }
+  const activeAgents = opts.agents.filter(
+    (a) => !opts.activeTargets || opts.activeTargets.has(a.id),
+  );
   const plans: PlannedLinkOp[] = [];
   const hubRules = join(canonicalHubPath, "AGENTS.md");
   const canonicalRules = opts.rules?.src ?? hubRules;
@@ -537,24 +567,25 @@ export function planLinkSync(
 
   const desired = new Map<string, { src: string; kind: "rules" | "skill"; skillName?: string }>();
 
-  for (const target of LINK_TARGETS) {
-    if (opts.activeTargets && !opts.activeTargets.has(target.targetId)) continue;
-    const rootDir = linkTargetRoot(target, homeDir, configBase);
-    if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) continue;
+  for (const agent of activeAgents) {
+    for (const layout of agent.linkRoots()) {
+      const rootDir = layout.root;
+      if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) continue;
 
-    if (target.rulesRel && hasRules) {
-      desired.set(join(rootDir, target.rulesRel), {
-        src: canonicalRules,
-        kind: "rules",
-      });
-    }
-    if (target.skillsRel && hasSkillsDir) {
-      for (const skillName of skillNames) {
-        desired.set(join(rootDir, target.skillsRel, skillName), {
-          src: join(canonicalSkills, skillName),
-          kind: "skill",
-          skillName,
+      if (layout.rulesRel && hasRules) {
+        desired.set(join(rootDir, layout.rulesRel), {
+          src: canonicalRules,
+          kind: "rules",
         });
+      }
+      if (layout.skillsRel && hasSkillsDir) {
+        for (const skillName of skillNames) {
+          desired.set(join(rootDir, layout.skillsRel, skillName), {
+            src: join(canonicalSkills, skillName),
+            kind: "skill",
+            skillName,
+          });
+        }
       }
     }
   }
@@ -618,7 +649,10 @@ export function planLinkSync(
     // the other.
     if (scoped) {
       const primary = recordedByPhysical.get(physicalPath(dup))!;
-      const owners = [resolveLinkTargetId(primary, homeDir, configBase), resolveLinkTargetId(dup, homeDir, configBase)]
+      const owners = [
+        resolveLinkOwnerId(primary, linkTargets),
+        resolveLinkOwnerId(dup, linkTargets),
+      ]
         .filter((o): o is AgentId => o !== null);
       if (owners.length === 0 || !owners.every((o) => opts.activeTargets!.has(o))) continue;
     }
@@ -696,8 +730,8 @@ export function planLinkSync(
     // longer desired. A record held by another desired spelling, or attributed to another target
     // (an excluded one included), stays where it is.
     if (recordedKey !== dst) {
-      const recordedOwner = resolveLinkTargetId(recordedKey, homeDir, configBase);
-      const dstOwner = resolveLinkTargetId(dst, homeDir, configBase);
+      const recordedOwner = resolveLinkOwnerId(recordedKey, linkTargets);
+      const dstOwner = resolveLinkOwnerId(dst, linkTargets);
       // Another desired spelling of the same link: move the record here only when this one is the
       // physical spelling and that one is not (both targets are in this run).
       const intoPhysical = desired.has(recordedKey) && symlinksIn(dst) < symlinksIn(recordedKey);
@@ -754,7 +788,7 @@ export function planLinkSync(
   for (const dst of Object.keys(state.links).sort()) {
     if (duplicateKeys.has(dst) || desired.has(dst) || desiredPhysical.has(physicalPath(dst))) continue;
     if (opts.activeTargets && opts.activeTargets.size < ALL_AGENTS.length) {
-      const ownerTarget = resolveLinkTargetId(dst, homeDir, configBase);
+      const ownerTarget = resolveLinkOwnerId(dst, linkTargets);
       if (ownerTarget === null || !opts.activeTargets.has(ownerTarget)) continue;
     }
     plans.push(planPruneLinkOp(dst, state.links[dst]!));
@@ -814,12 +848,17 @@ function withPhysical(rec: ManagedLinkRecord, physical: string | undefined): Man
   return physical !== undefined ? { ...rest, physical } : rest;
 }
 
-function atomicCreateOrReplaceSymlink(src: string, dst: string): void {
+function atomicCreateOrReplaceSymlink(
+  src: string,
+  dst: string,
+  clock: ClockPort = new SystemClock(),
+  random: RandomPort = new NodeRandom(),
+): void {
   const dir = dirname(dst);
   mkdirSync(dir, { recursive: true });
   const tmpLink = join(
     dir,
-    `.sync-agents-link-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`,
+    `.sync-agents-link-${process.pid}-${clock.nowMs()}-${randomHex(random, 4)}`,
   );
   symlinkSync(src, tmpLink);
   try {
@@ -923,7 +962,9 @@ export function applyLinkOp(
     return nextState;
   }
 
-  const opId = `link-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  const clock = new SystemClock();
+  const random = new NodeRandom();
+  const opId = `link-${clock.nowMs()}-${randomHex(random, 4)}`;
   const parentDir = dirname(plan.dst);
   const owner = predictNewEntryOwner(parentDir);
 
