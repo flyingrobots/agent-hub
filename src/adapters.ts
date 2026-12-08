@@ -281,6 +281,7 @@ const MANAGED_KEYS: Record<AgentId, { stdio: string[]; remote: string[] }> = {
     remote: ["url", "http_headers", "bearer_token_env_var", "env_http_headers"],
   },
   cursor: { stdio: ["type", "command", "args", "env"], remote: ["url", "headers"] },
+  grok: { stdio: ["command", "args", "env"], remote: ["type", "url", "headers"] },
   opencode: { stdio: ["type", "command", "environment"], remote: ["type", "url", "headers"] },
 };
 
@@ -407,6 +408,20 @@ export const MCP_ADAPTERS: readonly McpAdapterDef[] = [
     normalizeComparable: normalizeCodexComparable,
   },
   {
+    // RED stub for flyingrobots/agent-hub#98 — replaced in the green commit.
+    id: "grok",
+    label: "Grok Build",
+    format: "toml",
+    defaultMode: 0o600,
+    supportedTransports: ["stdio", "http", "sse"],
+    rootDir: (homeDir) => join(homeDir, ".grok"),
+    configPath: (homeDir) => join(homeDir, ".grok", "config.toml"),
+    compile() {
+      throw new Error("not implemented: grok MCP compile");
+    },
+    normalizeComparable: () => ({}),
+  },
+  {
     id: "cursor",
     label: "Cursor",
     format: "json",
@@ -477,6 +492,7 @@ export const MCP_ADAPTER_BY_ID: Record<AgentId, McpAdapterDef> = {
   antigravity: MCP_ADAPTERS[0]!,
   claude: MCP_ADAPTERS[1]!,
   codex: MCP_ADAPTERS[2]!,
-  cursor: MCP_ADAPTERS[3]!,
-  opencode: MCP_ADAPTERS[4]!,
+  grok: MCP_ADAPTERS[3]!,
+  cursor: MCP_ADAPTERS[4]!,
+  opencode: MCP_ADAPTERS[5]!,
 };

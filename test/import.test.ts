@@ -67,6 +67,20 @@ function nativeGenerator(seed: number) {
       case "antigravity":
         if (remote) return { serverUrl: url(), ...(Object.keys(headers).length ? { headers } : {}), disabled: false };
         return { command: word(), ...(rnd() < 0.5 ? { args: ["a"] } : {}), ...(Object.keys(env).length ? { env } : {}), disabled: false };
+      case "grok":
+        // Out of import property suite until flyingrobots/agent-hub#98 green; keep the switch exhaustive.
+        if (remote) {
+          return {
+            type: pick(["http", "sse"]),
+            url: url(),
+            ...(Object.keys(headers).length ? { headers } : {}),
+          };
+        }
+        return {
+          command: word(),
+          ...(rnd() < 0.5 ? { args: ["a"] } : {}),
+          ...(Object.keys(env).length ? { env } : {}),
+        };
     }
   };
 }

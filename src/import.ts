@@ -57,12 +57,13 @@ const strRecord = (v: unknown, where: string): Record<string, string> => {
  * expanded by one that reads them differently).
  */
 function fromNative(agent: AgentId, value: string, where: string): string {
-  if (agent === "claude") {
+  // Claude and Grok Build expand ${VAR} in MCP string fields.
+  if (agent === "claude" || agent === "grok") {
     const out = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
       if (!ENV_NAME.test(name)) throw new ImportError(`${where}: a \${...} reference whose name is not a portable variable name`);
       return `\${env:${name}}`;
     });
-    if (/\$\{(?!env:)/.test(out)) throw new ImportError(`${where}: Claude-specific \${...} syntax cannot be imported`);
+    if (/\$\{(?!env:)/.test(out)) throw new ImportError(`${where}: ${agent === "grok" ? "Grok" : "Claude"}-specific \${...} syntax cannot be imported`);
     if (out.includes("{env:") && !/\$\{env:/.test(out)) throw new ImportError(`${where}: literal {env:...} text cannot be imported`);
     return out;
   }
@@ -203,6 +204,30 @@ export function decompileEntry(agent: AgentId, raw: unknown, where = `${agent} e
         transport = "http";
         spec.url = conv(str(e.serverUrl, `${where}.serverUrl`), `${where}.serverUrl`);
         if (e.headers !== undefined) spec.headers = convAll(strRecord(e.headers, `${where}.headers`), `${where}.headers`);
+      }
+      break;
+    }
+    case "grok": {
+      // Same shape as Claude for stdio/http/sse; Grok's native TOML uses headers (not http_headers).
+      const t = e.type ?? (e.command !== undefined ? "stdio" : undefined);
+      if (t === "stdio" || (t === undefined && e.command !== undefined)) {
+        transport = "stdio";
+        spec.command = conv(str(e.command, `${where}.command`), `${where}.command`);
+        if (e.args !== undefined) {
+          const args = strArray(e.args, `${where}.args`);
+          if (args.length > 0) spec.args = args.map((a, i) => conv(a, `${where}.args[${i}]`));
+        }
+        if (e.env !== undefined) spec.env = convAll(strRecord(e.env, `${where}.env`), `${where}.env`);
+      } else if (t === "http" || t === "sse") {
+        transport = t;
+        spec.url = conv(str(e.url, `${where}.url`), `${where}.url`);
+        if (e.headers !== undefined) spec.headers = convAll(strRecord(e.headers, `${where}.headers`), `${where}.headers`);
+      } else if (e.url !== undefined) {
+        transport = "http";
+        spec.url = conv(str(e.url, `${where}.url`), `${where}.url`);
+        if (e.headers !== undefined) spec.headers = convAll(strRecord(e.headers, `${where}.headers`), `${where}.headers`);
+      } else {
+        throw new ImportError(`${where}: unsupported type ${JSON.stringify(e.type)}`);
       }
       break;
     }

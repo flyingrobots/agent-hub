@@ -1,9 +1,10 @@
-export type AgentId = "antigravity" | "claude" | "codex" | "cursor" | "opencode";
+export type AgentId = "antigravity" | "claude" | "codex" | "cursor" | "grok" | "opencode";
 export const ALL_AGENTS: readonly AgentId[] = [
   "antigravity",
   "claude",
   "codex",
   "cursor",
+  "grok",
   "opencode",
 ];
 
@@ -174,6 +175,8 @@ export type SyncOptions = {
   cwd?: string;
   xdgConfigHome?: string;
   xdgStateHome?: string;
+  /** Absolute Grok Build home (`$GROK_HOME`); default `~/.grok`. */
+  grokHome?: string;
   skillSources?: string[];
   skillOnly?: boolean;
   mcpOnly?: boolean;
