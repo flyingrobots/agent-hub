@@ -1,0 +1,19 @@
+M-A-1 exit=0 rules@custom=true rules@~/.grok=false defaultToml="model = \"untouched\""
+M-A-2 env-leak stdio=false http=false sse=false stdio={"command":"${BIN}","env":{"T":"${T}"}} sse={"type":"sse","url":"https://x/sse","headers":{"A":"${TOK}"}}
+M-A-3 exit=0 hasLeadingComment=true models={"default":"grok-4.5","aliases":["a","b"]} features={"experimental":true} mcp={"local":{"command":"/bin/true","env":{"TOKEN":"${TOKEN}"}}}
+M-A-3-raw-head="# leading comment must survive\nmodel = \"grok-4.5\"\n[models]\ndefault = \"grok-4.5\"\naliases = [\"a\", \"b\"]\n[features]\nexperime"
+M-A-4 grokSseRefused=false out={"type":"sse","url":"https://e/sse"} codexSseRefused=true
+M-A-5 relative=$TMPDIR/… abs=/abs/grok undef=$TMPDIR/…
+M-A-6 project-paths .grok/config.toml=>is not a project file sync-agents writes | config.toml=>is not a project file sync-agents writes | .grok/rules/AGENTS.md=>is not a project file sync-agents writes
+M-A-7 exit=0 cmd@custom=true cmd@default=false hasHint=true body=true
+M-A-8 decompile.spec={"command":"/bin/x","args":["--t","${env:TOK}"],"env":{"TOK":"${env:TOK}"}} diff=[]
+M-A-9 exit=0 hubMcp=true customRules=false defaultRules=true customHasMcpServers=true defaultToml="model = \"default-home\"\n\n[mcp_servers.probe]\ncommand = \"/usr/bin/true\""
+M-A-9-hub={
+  "mcp": {
+    "command": "/usr/bin/true"
+  }
+}
+
+M-A-9b exit=0 customRules=true defaultRules=false
+M-A-10 linkRoot=not-absolute mcpRoot=$HOME/someone/.grok diverge=true
+M-A-11 keepComment=true model="x" models={"default":"x"} mcp={"new":{"command":"/new","env":{"T":"${T}"}}}
