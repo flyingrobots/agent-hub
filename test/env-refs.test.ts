@@ -4,13 +4,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parseTargetSelector } from "../src/types.ts";
 import { runSync } from "./jsonl.ts";
-import { MCP_ADAPTER_BY_ID } from "../src/adapters.ts";
 import { detectPlaintextSecrets, exactEnvRef, hasEnvRef, parseEnvRefs, rewriteEnvRefs } from "../src/env-refs.ts";
 import { renderCodexSection, rewriteCodexToml } from "../src/toml-edit.ts";
 import type { AgentId, McpServerSpec, McpTransport } from "../src/types.ts";
+import { testAgent, testAgents } from "./_agents-fixture.ts";
 
 const compile = (agent: AgentId, transport: McpTransport, spec: McpServerSpec) =>
-  MCP_ADAPTER_BY_ID[agent].compile(transport, spec, "srv", "mcp/srv/mcp.json");
+  testAgent(agent).compileMcp(transport, spec, "srv", "mcp/srv/mcp.json");
 
 describe("${env:VAR} parsing (flyingrobots/agent-hub#6)", () => {
   test("parses exact, partial and repeated references; leaves other text alone", () => {
@@ -209,7 +209,7 @@ describe("hub mcp.json: allowPlaintextFields and detector wiring (flyingrobots/a
       allowPlaintextFields: ["env.API_KEY"],
     });
     const warnings: Array<{ server: string; field: string; reason: string; source: string }> = [];
-    loadCanonicalServers(hub, undefined, warnings);
+    loadCanonicalServers(hub, testAgents(), undefined, warnings);
     expect(warnings.map((w) => `${w.server}:${w.field}`)).toEqual(["gh:env.GITHUB_TOKEN"]);
     expect(warnings[0]!.source.endsWith("mcp/gh/mcp.json")).toBe(true);
   });
@@ -217,7 +217,7 @@ describe("hub mcp.json: allowPlaintextFields and detector wiring (flyingrobots/a
   test("allowPlaintextFields must be an array of field paths", () => {
     for (const bad of ["env.X", [1], [""]]) {
       const hub = hubWith({ mcp: { command: "/bin/gh" }, allowPlaintextFields: bad });
-      expect(() => loadCanonicalServers(hub)).toThrow(/allowPlaintextFields/);
+      expect(() => loadCanonicalServers(hub, testAgents())).toThrow(/allowPlaintextFields/);
     }
   });
 });
@@ -318,7 +318,7 @@ describe("refusals never print a value (Baker Street PR #33 Holmes F1)", () => {
     for (const value of [`Bearer ${token} \${env:TOK`, `\${env:${token.toLowerCase()}}`]) {
       let message = "";
       try {
-        MCP_ADAPTER_BY_ID.claude.compile("http", { url: "https://h", headers: { Authorization: value } }, "srv", "mcp/srv/mcp.json");
+        testAgent("claude").compileMcp("http", { url: "https://h", headers: { Authorization: value } }, "srv", "mcp/srv/mcp.json");
       } catch (err) {
         message = String(err);
       }

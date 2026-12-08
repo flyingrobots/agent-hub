@@ -187,22 +187,46 @@ export type SyncOptions = {
   cwd?: string;
   xdgConfigHome?: string;
   xdgStateHome?: string;
-  /** Absolute Grok Build home (`$GROK_HOME`); default `~/.grok`. */
-  grokHome?: string;
+  /**
+   * Injected agent-root resolution (tests). Production uses the platform {@link AgentPathsPort}
+   * from the host edge — never a Grok-specific override field.
+   */
+  paths?: import("./ports/agent-paths.ts").AgentPathsPort;
+  /** Injected filesystem port (tests). Production uses {@link NodeFileSystem} at the host edge. */
+  fs?: import("./ports/file-system.ts").FileSystemPort;
+  /** Injected clock (tests). Production uses {@link SystemClock} at the host edge. */
+  clock?: import("./ports/clock.ts").ClockPort;
+  /** Injected entropy (tests). Production uses {@link NodeRandom} at the host edge. */
+  random?: import("./ports/random.ts").RandomPort;
+  /** Injected JSON codec (tests). */
+  json?: import("./ports/json-codec.ts").JsonCodecPort;
+  /**
+   * Named run policy. When omitted, derived from the optional boolean flags below
+   * via {@link SyncRunPolicy.fromFlags}.
+   */
+  policy?: import("./sync-policy.ts").SyncRunPolicy;
   skillSources?: string[];
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   skillOnly?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   mcpOnly?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   forceSkill?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   force?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   dryRun?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   checkOnly?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   adopt?: boolean;
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   explain?: boolean;
   targets?: TargetSelector[];
   disownLegacy?: Array<{ agent: AgentId; name: string }>;
-  /** Project mode (flyingrobots/agent-hub#11): sync <repo>/.agents/ into the repository. */
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   project?: boolean;
-  /** With project: rebuild .agents/sync.lock.json from outputs equal to the intended bytes. */
+  /** @deprecated Prefer {@link SyncOptions.policy}. */
   relock?: boolean;
   /** Called with each output event as it happens (the CLI prints it at once). */
   onEvent?: (event: import("./output.ts").OutputEvent) => void;

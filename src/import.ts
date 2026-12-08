@@ -4,16 +4,18 @@
  * (plus its `extra` native fields) must give back an entry equal to the original. Nothing here
  * writes files; callers do, after the gates pass.
  */
-import { applyExtra, MCP_ADAPTER_BY_ID, managedKeys } from "./adapters.ts";
+import type { AgentAdapter } from "./agents/index.ts";
+import { WarpError } from "./errors.ts";
 import { ENV_NAME, detectPlaintextSecrets, rewriteEnvRefs, specFields } from "./env-refs.ts";
+import { managedKeys } from "./mcp-normalize.ts";
 import { mergeSpec } from "./mcp.ts";
 import { renderCodexSection } from "./toml-edit.ts";
 import { isPlainObject, stableJson } from "./paths.ts";
 import { ALL_AGENTS, type AgentId, type McpServerSpec, type McpTransport } from "./types.ts";
 
-export class ImportError extends Error {
+export class ImportError extends WarpError {
   constructor(message: string) {
-    super(message);
+    super("import", message);
     this.name = "ImportError";
   }
 }
@@ -24,14 +26,19 @@ export { managedKeys };
 
 /** Compile a spec for one agent and add its `extra` native fields, refusing managed names. */
 export function compileWithExtra(
-  agent: AgentId,
+  agent: AgentAdapter,
   transport: McpTransport,
   spec: McpServerSpec,
   extra: Record<string, unknown> = {},
   serverName = "server",
   sourceLabel = "import",
 ): Record<string, unknown> {
-  return applyExtra(agent, transport, MCP_ADAPTER_BY_ID[agent].compile(transport, spec, serverName, sourceLabel), extra, sourceLabel);
+  return agent.applyMcpExtra(
+    transport,
+    agent.compileMcp(transport, spec, serverName, sourceLabel),
+    extra,
+    sourceLabel,
+  );
 }
 
 const str = (v: unknown, where: string): string => {
@@ -243,15 +250,14 @@ export function decompileEntry(agent: AgentId, raw: unknown, where = `${agent} e
 }
 
 /** Paths whose values differ between compile(decompile(raw)) and raw; empty when lossless. */
-export function roundTripDiff(agent: AgentId, raw: unknown, d: Decompiled): string[] {
-  const adapter = MCP_ADAPTER_BY_ID[agent];
+export function roundTripDiff(agent: AgentAdapter, raw: unknown, d: Decompiled): string[] {
   let compiled: Record<string, unknown>;
   try {
     compiled = compileWithExtra(agent, d.transport, d.spec, d.extra);
   } catch (err) {
     return [`compile: ${err instanceof Error ? err.message : String(err)}`];
   }
-  if (agent === "codex" || agent === "grok") {
+  if (agent.roundTripRequiresTomlWriteback()) {
     // An entry the TOML editor cannot write back (nested tables in extra) is not lossless.
     try {
       renderCodexSection("server", compiled);
@@ -259,8 +265,8 @@ export function roundTripDiff(agent: AgentId, raw: unknown, d: Decompiled): stri
       return [`config.toml: cannot be written back (${err instanceof Error ? err.message : String(err)})`];
     }
   }
-  const a = adapter.normalizeComparable(compiled);
-  const b = adapter.normalizeComparable(raw);
+  const a = agent.normalizeMcpEntry(compiled);
+  const b = agent.normalizeMcpEntry(raw);
   const diffs: string[] = [];
   const walk = (x: unknown, y: unknown, path: string) => {
     if (stableJson(x) === stableJson(y)) return;
@@ -330,27 +336,31 @@ export type AggregateResult = {
 export function aggregateServers(
   native: ReadonlyMap<AgentId, ReadonlyMap<string, unknown>>,
   installed: ReadonlySet<AgentId>,
+  agents: readonly AgentAdapter[],
 ): AggregateResult {
+  const byId = new Map(agents.map((a) => [a.id, a]));
   const servers = new Map<string, ServerDoc>();
   const refused: AggregateResult["refused"] = [];
   const names = [...new Set([...native.values()].flatMap((m) => [...m.keys()]))].sort();
   for (const name of names) {
     const per = new Map<AgentId, Decompiled>();
     let failed = false;
-    for (const agent of ALL_AGENTS) {
-      const raw = native.get(agent)?.get(name);
+    for (const agentId of ALL_AGENTS) {
+      const raw = native.get(agentId)?.get(name);
       if (raw === undefined) continue;
+      const adapter = byId.get(agentId);
+      if (!adapter) continue;
       try {
-        const d = decompileEntry(agent, raw, `${agent} mcp server "${name}"`);
-        const diff = roundTripDiff(agent, raw, d);
+        const d = decompileEntry(agentId, raw, `${agentId} mcp server "${name}"`);
+        const diff = roundTripDiff(adapter, raw, d);
         if (diff.length > 0) {
-          refused.push({ server: name, agent, reason: `not lossless: ${diff.join("; ")}` });
+          refused.push({ server: name, agent: agentId, reason: `not lossless: ${diff.join("; ")}` });
           failed = true;
           break;
         }
-        per.set(agent, d);
+        per.set(agentId, d);
       } catch (err) {
-        refused.push({ server: name, agent, reason: err instanceof Error ? err.message : String(err) });
+        refused.push({ server: name, agent: agentId, reason: err instanceof Error ? err.message : String(err) });
         failed = true;
         break;
       }

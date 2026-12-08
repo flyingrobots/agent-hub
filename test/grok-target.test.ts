@@ -17,9 +17,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MCP_ADAPTER_BY_ID } from "../src/adapters.ts";
 import { getStatePaths, loadOwnershipState } from "../src/state.ts";
 import { parseTargetSelector, type McpServerSpec, type SyncOptions } from "../src/types.ts";
+import { fixedGrokPaths, testAgent } from "./_agents-fixture.ts";
 import { runSync } from "./jsonl.ts";
 
 const tempRoots: string[] = [];
@@ -45,13 +45,13 @@ function sandbox(opts: { grokHomeRel?: string; withGrok?: boolean } = {}) {
     homeDir: home,
     xdgConfigHome: join(home, ".config"),
     xdgStateHome: join(home, ".local", "state"),
-    ...(opts.grokHomeRel ? { grokHome: grokRoot } : {}),
+    ...(opts.grokHomeRel ? { paths: fixedGrokPaths(home, grokRoot, join(home, ".config")) } : {}),
   };
   return { home, hub, grokRoot, base };
 }
 
 const compile = (transport: "stdio" | "http" | "sse", spec: McpServerSpec) =>
-  MCP_ADAPTER_BY_ID.grok.compile(transport, spec, "srv", "mcp/srv/mcp.json");
+  testAgent("grok").compileMcp(transport, spec, "srv", "mcp/srv/mcp.json");
 
 describe("Grok Build target (flyingrobots/agent-hub#98)", () => {
   test("parseTargetSelector accepts grok, grok:mcp and grok:links", () => {

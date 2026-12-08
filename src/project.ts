@@ -25,11 +25,13 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
+import { createInstalled } from "./agents/index.ts";
 import { loadCanonicalServers, type PlaintextSecretWarning, type VaultInvocation } from "./mcp.ts";
 import { formatExplainBlock, formatOpSummary, opData, type OutputEvent, type SchemaId } from "./output.ts";
 import { atomicWriteDurable, expandTilde, findDuplicateJsonKey, isPlainObject, sha256Hex } from "./paths.ts";
+import { createHostPorts } from "./ports/host.ts";
 import { renderCodexSection } from "./toml-edit.ts";
-import { resolveTargetScope, type AgentId, type ApplyHooks, type PlannedOp, type SyncOptions, type SyncRunResult, type TargetScope } from "./types.ts";
+import { ALL_AGENTS, resolveTargetScope, type AgentId, type ApplyHooks, type PlannedOp, type SyncOptions, type SyncRunResult, type TargetScope } from "./types.ts";
 import { findGrant, loadGrants, realProgram, vaultStateDir } from "./vault.ts";
 import { acquireApplyLock, LockBusyError, LockSystemError, releaseApplyLock, type ApplyLockHandle } from "./lock.ts";
 
@@ -269,21 +271,27 @@ function intendedOutputs(
   const outs: Output[] = [];
   assertMcpInputsSafe(repo, hub);
   const mcpAgents = new Set<AgentId>(PROJECT_MCP_AGENTS.filter((a) => scope.mcp.has(a)));
+  const host = createHostPorts({ homeDir: homedir() });
+  const adapters = createInstalled(host.paths, host.fs, ALL_AGENTS);
+  const byId = new Map(adapters.map((a) => [a.id, a]));
   // The bare launcher, so committed files are the same on every machine.
-  const servers = loadCanonicalServers(hub, mcpAgents, warnings, { execPath: "sync-agents", invocations });
+  const servers = loadCanonicalServers(hub, adapters, mcpAgents, warnings, { execPath: "sync-agents", invocations });
   const names = [...servers.keys()].sort(byCodeUnit);
-  for (const [rel, agent] of Object.entries(FILE_OUTPUTS)) {
-    if (!mcpAgents.has(agent)) continue;
+  for (const [rel, agentId] of Object.entries(FILE_OUTPUTS)) {
+    if (!mcpAgents.has(agentId)) continue;
+    const adapter = byId.get(agentId);
+    if (!adapter) continue;
     const entries: Array<[string, Record<string, unknown>]> = [];
     for (const n of names) {
-      const e = servers.get(n)![agent];
+      const e = servers.get(n)![agentId];
       if (e) entries.push([n, e]);
     }
     if (entries.length === 0) continue;
-    let body: string;
-    if (agent === "codex") body = `${entries.map(([n, e]) => renderCodexSection(n, e)).join("\n\n")}\n`;
-    else if (agent === "opencode") body = `${JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: Object.fromEntries(entries) }, null, 2)}\n`;
-    else body = `${JSON.stringify({ mcpServers: Object.fromEntries(entries) }, null, 2)}\n`;
+    let body = adapter.renderProjectMcp(entries);
+    if (body === null && agentId === "codex") {
+      body = `${entries.map(([n, e]) => renderCodexSection(n, e)).join("\n\n")}\n`;
+    }
+    if (body === null) continue;
     outs.push({ rel, kind: "file", domain: "mcp", body });
   }
   const rules = join(hub, "AGENTS.md");

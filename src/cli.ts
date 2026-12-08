@@ -2,7 +2,10 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveGrokHome, xdgConfigBase } from "./adapters.ts";
+import { xdgConfigBase } from "./adapters.ts";
+import { createInstalled, detectInstalled, type AgentAdapter } from "./agent-adapter.ts";
+import { createHostPorts } from "./ports/host.ts";
+import { SyncRunPolicy } from "./sync-policy.ts";
 import { IMPORT_USAGE, parseSubcommand, PULL_USAGE, runImport, runPull, type ParsedSubcommand, type PullOptions } from "./import-cli.ts";
 import { formatExplainBlock, formatOpSummary, opData, resetOutput, SCHEMAS, schemaEvents, writeEvents, writeFailed, type OutputEvent, type SchemaId } from "./output.ts";
 import { applyLinkOp, planLinkSync, type PlannedLinkOp } from "./links.ts";
@@ -205,7 +208,8 @@ function buildSyncPlan(
     scope: TargetScope;
     configPath: string;
     configBase: string;
-    grokHome: string;
+    /** Installed adapters for this run (detect → createInstalled at the host edge). */
+    agents: readonly AgentAdapter[];
     disownLegacy: Array<{ agent: AgentId; name: string }>;
     /** Where the generated rules file lives while this machine has machine instructions. */
     rulesPath: string;
@@ -239,7 +243,7 @@ function buildSyncPlan(
             force: opts.force,
             activeTargets: opts.scope.links,
             configBase: opts.configBase,
-            grokHome: opts.grokHome,
+            agents: opts.agents,
             plannedSkillSources: stagedSkills.plannedSkillSources,
             ...(machineRules
               ? {
@@ -257,10 +261,9 @@ function buildSyncPlan(
     const filePlans: PlannedFileOp[] =
       opts.skillOnly || opts.mcpOnly
         ? []
-        : planPrimitives(canonicalHubPath, homeDir, opts.configBase, state, opts.scope.links, {
+        : planPrimitives(canonicalHubPath, state, opts.scope.links, opts.agents, {
             adopt: opts.adopt,
             force: opts.force,
-            grokHome: opts.grokHome,
           });
 
     const mcpPlan = opts.skillOnly
@@ -271,7 +274,7 @@ function buildSyncPlan(
           activeTargets: opts.scope.mcp,
           configPath: opts.configPath,
           configBase: opts.configBase,
-          grokHome: opts.grokHome,
+          agents: opts.agents,
           disownLegacy: opts.disownLegacy,
         });
 
@@ -378,14 +381,28 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
   const xdgConfigHome = options.xdgConfigHome ?? process.env.XDG_CONFIG_HOME;
   const xdgStateHome = options.xdgStateHome ?? process.env.XDG_STATE_HOME;
   const skillSources = options.skillSources ?? [];
-  const skillOnly = Boolean(options.skillOnly);
-  const mcpOnly = Boolean(options.mcpOnly);
-  const forceSkill = Boolean(options.forceSkill);
-  const force = Boolean(options.force);
-  const checkOnly = Boolean(options.checkOnly);
-  const explain = Boolean(options.explain);
-  const dryRun = Boolean(options.dryRun || checkOnly || explain);
-  const adopt = Boolean(options.adopt);
+  const policy =
+    options.policy ??
+    SyncRunPolicy.fromFlags({
+      skillOnly: options.skillOnly,
+      mcpOnly: options.mcpOnly,
+      forceSkill: options.forceSkill,
+      force: options.force,
+      checkOnly: options.checkOnly,
+      explain: options.explain,
+      dryRun: options.dryRun,
+      adopt: options.adopt,
+      project: options.project,
+      relock: options.relock,
+    });
+  const skillOnly = policy.skillOnly;
+  const mcpOnly = policy.mcpOnly;
+  const forceSkill = policy.forceSkill;
+  const force = policy.force;
+  const checkOnly = policy.checkOnly;
+  const explain = policy.explain;
+  const dryRun = policy.dryRun;
+  const adopt = policy.adopt;
   const disownLegacy = options.disownLegacy ?? [];
   const cmdLabel = mcpOnly ? "mcp-sync" : "sync-agents";
 
@@ -408,8 +425,22 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
     fail("config", labeled(err instanceof Error ? err.message : String(err)));
     return done(1);
   }
-  const configBase = xdgConfigBase(homeDir, xdgConfigHome);
-  const grokHome = resolveGrokHome(homeDir, options.grokHome ?? process.env.GROK_HOME);
+  const host = createHostPorts({
+    homeDir,
+    xdgConfigHome,
+    grokHomeEnv: process.env.GROK_HOME,
+    fs: options.fs,
+    paths: options.paths,
+    clock: options.clock,
+    random: options.random,
+    json: options.json,
+  });
+  const configBase = host.paths.configBase();
+  // Detect installed agents, then allocate only those in scope (never construct-all-then-filter).
+  // Construct every installed agent: planners filter by activeTargets, but link ownership
+  // resolution must still attribute records that belong to an installed agent outside scope.
+  const installed = detectInstalled(host.paths, host.fs);
+  const agents = createInstalled(host.paths, host.fs, installed);
 
   if (skillOnly && disownLegacy.length > 0) {
     fail("usage", `${cmdLabel}: --skill-only cannot be combined with --disown-legacy (MCP planning does not run)`);
@@ -527,7 +558,7 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
         scope,
         configPath,
         configBase,
-        grokHome,
+        agents,
         disownLegacy,
         rulesPath: paths.rulesPath,
       });
@@ -641,7 +672,7 @@ export function runSync(options: SyncOptions, hooks?: ApplyHooks): SyncRunResult
       scope,
       configPath,
       configBase,
-      grokHome,
+      agents,
       disownLegacy,
       rulesPath: paths.rulesPath,
     });

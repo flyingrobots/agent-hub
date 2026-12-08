@@ -455,6 +455,10 @@ else
   mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/src" "$STAGE_DIR/skills"
   cp "$REPO_DIR/bin/sync-agents" "$STAGE_DIR/bin/sync-agents"
   cp "$REPO_DIR"/src/*.ts "$STAGE_DIR/src/"
+  # Nested modules (ports, per-agent adapters) — not matched by src/*.ts.
+  mkdir -p "$STAGE_DIR/src/ports" "$STAGE_DIR/src/agents"
+  cp "$REPO_DIR"/src/ports/*.ts "$STAGE_DIR/src/ports/"
+  cp "$REPO_DIR"/src/agents/*.ts "$STAGE_DIR/src/agents/"
 fi
 cp -R "$REPO_DIR/skills/agent-hub" "$STAGE_DIR/skills/agent-hub"
 # The output message schemas: the source engine imports them; beside a binary (which embeds them)

@@ -1,54 +1,34 @@
-import { randomBytes } from "node:crypto";
 import { detectPlaintextSecrets, specFields, validateSpecRefs } from "./env-refs.ts";
 import { homedir } from "node:os";
 import { compileVaultSpec, defaultExecPath, vaultUses } from "./vault.ts";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { AgentAdapter } from "./agents/index.ts";
+import { emptyMcpLoad } from "./agents/mcp-file-io.ts";
+import type { NativeMcpEntry } from "./agents/native-mcp.ts";
+import { SystemClock } from "./ports/clock.ts";
 import {
-  applyExtra,
-  MCP_ADAPTER_BY_ID,
-  MCP_ADAPTERS,
-  normalizeAntigravityComparable,
-  normalizeClaudeComparable,
-  type McpAdapterDef,
-} from "./adapters.ts";
-import {
-  atomicWriteDurable,
   captureFileSnapshot,
   isPlainObject,
   parseJsonFile,
-  parseStrictJsonTargetFile,
   physicalPath,
-  predictNewEntryOwner,
   sha256Hex,
-  snapshotsEqual,
   stableJson,
 } from "./paths.ts";
 import {
-  applyStateDelta,
-  clearJournal,
-  saveOwnershipState,
-  writeJournal,
-} from "./state.ts";
-import { rewriteCodexToml } from "./toml-edit.ts";
-import {
   ALL_AGENTS,
   type AgentId,
-  type ApplyHooks,
   type LegacyManifestV1,
   type ManagedMcpRecord,
   type McpServerSpec,
   type McpTransport,
   type OwnershipBasis,
   type OwnershipStateV2,
-  type PendingJournalRecord,
   type PlannedOp,
   type RawMcpDocument,
-  type StateDelta,
-  type TargetSnapshot,
 } from "./types.ts";
 
-export { normalizeAntigravityComparable, normalizeClaudeComparable };
+export { normalizeAntigravityComparable, normalizeClaudeComparable } from "./mcp-normalize.ts";
 
 const SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -58,29 +38,16 @@ const SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  */
 export type CompiledServerMap = Map<string, Partial<Record<AgentId, Record<string, unknown> | null>>>;
 
-export type PlannedMcpTarget = {
-  agent: AgentId;
-  rootDir: string;
-  configPath: string;
-  ops: PlannedOp[];
-  targetMutation: boolean;
-  ledgerMutation: boolean;
-  beforeSnapshot: TargetSnapshot;
-  renderedContent?: string;
-  targetMode: number;
-  nextAgentMcp: Record<string, ManagedMcpRecord>;
-  nextResolvedLegacyV1: string[];
-  basis: OwnershipBasis | "managed";
-  summaryReason: string;
-};
+export type { PlannedMcpTarget } from "./mcp-types.ts";
+import type { PlannedMcpTarget } from "./mcp-types.ts";
 
 type TransportFamily = "stdio" | "remote" | null;
 
 type TargetPlanCtx = {
-  adapter: McpAdapterDef;
+  agent: AgentAdapter;
   configPath: string;
   existingMap: Record<string, unknown>;
-  codexUpdates: Map<string, Record<string, unknown> | null>;
+  serverUpdates: Map<string, NativeMcpEntry | null>;
   nextAgentMcp: Record<string, ManagedMcpRecord>;
   nextResolvedLegacySet: Set<string>;
   ops: PlannedOp[];
@@ -279,11 +246,12 @@ export function mergeSpec(
 }
 
 export function compileAgentEntry(
-  agent: AgentId,
+  agent: AgentAdapter,
   serverName: string,
   spec: McpServerSpec,
   sourceLabel: string,
 ): Record<string, unknown> | null {
+  const agentId = agent.id;
   // Step 1: Uniform disabled-first precedence across all adapters.
   if (spec.disabled === true) {
     return null;
@@ -291,48 +259,48 @@ export function compileAgentEntry(
 
   // Step 2: Validate resolved active transport.
   if (spec.command && spec.url) {
-    throw new Error(`${sourceLabel} (${agent}): cannot specify both "command" and "url"`);
+    throw new Error(`${sourceLabel} (${agentId}): cannot specify both "command" and "url"`);
   }
 
   let transport: McpTransport;
   if (spec.command) {
     if (spec.transport && spec.transport !== "stdio") {
       throw new Error(
-        `${sourceLabel} (${agent}): "command" requires transport "stdio" (got "${spec.transport}")`,
+        `${sourceLabel} (${agentId}): "command" requires transport "stdio" (got "${spec.transport}")`,
       );
     }
     if (spec.headers && Object.keys(spec.headers).length > 0) {
-      throw new Error(`${sourceLabel} (${agent}): "headers" is not valid for stdio transport`);
+      throw new Error(`${sourceLabel} (${agentId}): "headers" is not valid for stdio transport`);
     }
     transport = "stdio";
   } else if (spec.url) {
     if (spec.transport !== "http" && spec.transport !== "sse") {
       throw new Error(
-        `${sourceLabel} (${agent}): remote "url" for MCP "${serverName}" must explicitly specify "transport": "http" (streamable HTTP) or "transport": "sse"`,
+        `${sourceLabel} (${agentId}): remote "url" for MCP "${serverName}" must explicitly specify "transport": "http" (streamable HTTP) or "transport": "sse"`,
       );
     }
     if (spec.args && spec.args.length > 0) {
-      throw new Error(`${sourceLabel} (${agent}): "args" is not valid for remote transport`);
+      throw new Error(`${sourceLabel} (${agentId}): "args" is not valid for remote transport`);
     }
     if (spec.env && Object.keys(spec.env).length > 0) {
-      throw new Error(`${sourceLabel} (${agent}): "env" is not valid for remote transport`);
+      throw new Error(`${sourceLabel} (${agentId}): "env" is not valid for remote transport`);
     }
     transport = spec.transport;
   } else {
     throw new Error(
-      `${sourceLabel} (${agent}): enabled MCP "${serverName}" must specify either "command" (stdio) or "url" + "transport" ("http" | "sse")`,
+      `${sourceLabel} (${agentId}): enabled MCP "${serverName}" must specify either "command" (stdio) or "url" + "transport" ("http" | "sse")`,
     );
   }
 
   const { extra, ...portable } = spec;
-  return applyExtra(
-    agent,
+  return agent.applyMcpExtra(
     transport,
-    MCP_ADAPTER_BY_ID[agent].compile(transport, portable, serverName, sourceLabel),
+    agent.compileMcp(transport, portable, serverName, sourceLabel),
     extra,
-    `${sourceLabel}#overrides.${agent}`,
+    `${sourceLabel}#overrides.${agentId}`,
   );
 }
+
 
 /** A literal that looks like a credential in a hub server spec (warning only, Phase 2). */
 export type PlaintextSecretWarning = { server: string; field: string; reason: string; source: string };
@@ -342,10 +310,12 @@ export type VaultInvocation = { server: string; agent: AgentId; env: string; key
 
 export function loadCanonicalServers(
   canonicalHubPath: string,
+  agents: readonly AgentAdapter[],
   activeTargets?: ReadonlySet<AgentId>,
   warnings?: PlaintextSecretWarning[],
   vault?: { execPath: string; invocations?: VaultInvocation[] },
 ): CompiledServerMap {
+  const byId = new Map(agents.map((a) => [a.id, a]));
   const result: CompiledServerMap = new Map();
   const mcpRoot = join(canonicalHubPath, "mcp");
   if (!existsSync(mcpRoot)) return result;
@@ -455,7 +425,9 @@ export function loadCanonicalServers(
           throw new Error(`${basePath}: MCP "${name}": ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      compiled[agent] = compileAgentEntry(agent, name, resolved, basePath);
+      const adapter = byId.get(agent);
+      if (!adapter) continue;
+      compiled[agent] = compileAgentEntry(adapter, name, resolved, basePath);
     }
 
     result.set(name, compiled);
@@ -521,8 +493,8 @@ function planDisabledServerOp(
   managedRec: ManagedMcpRecord | undefined,
   isLegacy: boolean,
 ): void {
-  const { adapter, configPath } = ctx;
-  const agent = adapter.id;
+  const { agent, configPath } = ctx;
+  const agentId = agent.id;
 
   if (!hasExisting) {
     if (managedRec) {
@@ -575,8 +547,7 @@ function planDisabledServerOp(
 
   if (managedRec) {
     if (existingDigest === managedRec.digest || ctx.opts.force) {
-      delete ctx.existingMap[name];
-      if (adapter.format === "toml") ctx.codexUpdates.set(name, null);
+      ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, name, null);
       ctx.targetMutation = true;
       ctx.ledgerMutation = true;
       ctx.basisUsed =
@@ -618,8 +589,7 @@ function planDisabledServerOp(
 
   if (isLegacy) {
     if (ctx.opts.force) {
-      delete ctx.existingMap[name];
-      if (adapter.format === "toml") ctx.codexUpdates.set(name, null);
+      ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, name, null);
       ctx.nextResolvedLegacySet.add(name);
       ctx.targetMutation = true;
       ctx.ledgerMutation = true;
@@ -647,7 +617,7 @@ function planDisabledServerOp(
         intended: "omitted (disabled)",
         ownershipBasis: "legacy-v1-unverified",
         reason: `MCP "${name}" is disabled in canonical config, but ${configPath} has an existing entry with unverified legacy v1 provenance`,
-        nextStep: `Re-run with --force to delete it, or remove/rename <hub>/mcp/${name} and run --disown-legacy ${agent}:${name} to retain it unowned`,
+        nextStep: `Re-run with --force to delete it, or remove/rename <hub>/mcp/${name} and run --disown-legacy ${agentId}:${name} to retain it unowned`,
         targetMutation: false,
         ledgerMutation: false,
       });
@@ -657,8 +627,7 @@ function planDisabledServerOp(
 
   // Unmanaged collision on disabled canonical MCP: NEVER acquire ownership!
   if (ctx.opts.force) {
-    delete ctx.existingMap[name];
-    if (adapter.format === "toml") ctx.codexUpdates.set(name, null);
+    ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, name, null);
     ctx.targetMutation = true;
     ctx.basisUsed = "forced";
     ctx.changeSummaries.push(`force-remove unmanaged disabled MCP ${name}`);
@@ -700,12 +669,11 @@ function planEnabledServerOp(
   managedRec: ManagedMcpRecord | undefined,
   isLegacy: boolean,
 ): void {
-  const { adapter, configPath } = ctx;
+  const { agent, configPath } = ctx;
   const desiredDigest = sha256Hex(stableJson(desired));
 
   if (!hasExisting) {
-    ctx.existingMap[name] = desired;
-    if (adapter.format === "toml") ctx.codexUpdates.set(name, desired);
+    ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, name, desired);
     ctx.nextAgentMcp[name] = {
       configPath,
       digest: desiredDigest,
@@ -778,8 +746,7 @@ function planEnabledServerOp(
     }
 
     if (matchesRecorded || ctx.opts.force) {
-      ctx.existingMap[name] = desired;
-      if (adapter.format === "toml") ctx.codexUpdates.set(name, desired);
+      ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, name, desired);
       const nextBasis: OwnershipBasis =
         !matchesRecorded && ctx.opts.force ? "forced" : managedRec.basis;
       ctx.nextAgentMcp[name] = {
@@ -874,8 +841,7 @@ function planEnabledServerOp(
   }
 
   if (ctx.opts.force) {
-    ctx.existingMap[name] = desired;
-    if (adapter.format === "toml") ctx.codexUpdates.set(name, desired);
+    ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, name, desired);
     ctx.nextAgentMcp[name] = {
       configPath,
       digest: desiredDigest,
@@ -923,7 +889,7 @@ function planRemovedManagedOp(
   oldName: string,
   managedRec: ManagedMcpRecord,
 ): void {
-  const { adapter, configPath } = ctx;
+  const { agent, configPath } = ctx;
   const hasExisting = Object.prototype.hasOwnProperty.call(ctx.existingMap, oldName);
 
   if (!hasExisting) {
@@ -944,12 +910,11 @@ function planRemovedManagedOp(
     return;
   }
 
-  const comparableExisting = adapter.normalizeComparable(ctx.existingMap[oldName]);
+  const comparableExisting = agent.normalizeMcpEntry(ctx.existingMap[oldName]);
   const existingDigest = sha256Hex(stableJson(comparableExisting));
 
   if (existingDigest === managedRec.digest || ctx.opts.force) {
-    delete ctx.existingMap[oldName];
-    if (adapter.format === "toml") ctx.codexUpdates.set(oldName, null);
+    ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, oldName, null);
     ctx.targetMutation = true;
     ctx.ledgerMutation = true;
     if (existingDigest !== managedRec.digest && ctx.opts.force) ctx.basisUsed = "forced";
@@ -992,8 +957,8 @@ function planRemovedLegacyOp(
   legacyName: string,
   disownSet: Set<string>,
 ): void {
-  const { adapter, configPath } = ctx;
-  const agent = adapter.id;
+  const { agent, configPath } = ctx;
+  const agentId = agent.id;
   const hasExisting = Object.prototype.hasOwnProperty.call(ctx.existingMap, legacyName);
 
   if (!hasExisting) {
@@ -1027,13 +992,12 @@ function planRemovedLegacyOp(
       observed: "existing personal entry with unverified legacy v1 claim (canonical removed)",
       intended: "retire legacy v1 claim in ledger and retain personal entry unowned",
       ownershipBasis: "legacy-v1-unverified",
-      reason: `explicit --disown-legacy ${agent}:${legacyName} authorized retiring claim without modifying ${configPath}`,
+      reason: `explicit --disown-legacy ${agentId}:${legacyName} authorized retiring claim without modifying ${configPath}`,
       targetMutation: false,
       ledgerMutation: true,
     });
   } else if (ctx.opts.force) {
-    delete ctx.existingMap[legacyName];
-    if (adapter.format === "toml") ctx.codexUpdates.set(legacyName, null);
+    ctx.agent.recordMcpServerChange(ctx.existingMap, ctx.serverUpdates, legacyName, null);
     ctx.nextResolvedLegacySet.add(legacyName);
     ctx.targetMutation = true;
     ctx.ledgerMutation = true;
@@ -1061,7 +1025,7 @@ function planRemovedLegacyOp(
       intended: "verify whether to delete or retain personal entry",
       ownershipBasis: "legacy-v1-unverified",
       reason: `refusing to auto-prune "${legacyName}" from ${configPath}: legacy v1 provenance is unverified`,
-      nextStep: `Run --disown-legacy ${agent}:${legacyName} to keep it unowned, or --force to delete it`,
+      nextStep: `Run --disown-legacy ${agentId}:${legacyName} to keep it unowned, or --force to delete it`,
       targetMutation: false,
       ledgerMutation: false,
     });
@@ -1080,115 +1044,38 @@ export function targetOptOutHint(agent: AgentId, configPath: string): string {
 const NOT_APPLIED = "no Phase 2 target or ledger changes were applied in this run";
 
 function planSingleMcpTarget(
-  adapter: McpAdapterDef,
+  agent: AgentAdapter,
   homeDir: string,
   servers: CompiledServerMap,
   state: OwnershipStateV2,
   legacyV1: LegacyManifestV1 | null,
   disownSet: Set<string>,
   now: string,
-  opts: { adopt: boolean; force: boolean; configPath: string; configBase: string; grokHome: string },
+  opts: { adopt: boolean; force: boolean; configPath: string; configBase: string },
 ): PlannedMcpTarget | null {
-  const rootDir = adapter.rootDir(homeDir, opts.configBase, opts.grokHome);
-  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return null;
+  const rootDir = agent.mcpInstallRoot();
+  if (!rootDir || !existsSync(rootDir) || !statSync(rootDir).isDirectory()) return null;
 
-  const configPath = adapter.configPath(homeDir, opts.configBase, opts.grokHome);
+  const configPath = agent.mcpConfigPath();
+  if (!configPath) return null;
   const beforeSnapshot = captureFileSnapshot(configPath);
   if (beforeSnapshot.kind !== "absent" && beforeSnapshot.kind !== "file") {
-    throw new Error(`mcp-sync: expected regular file at ${configPath}; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`);
+    throw new Error(`mcp-sync: expected regular file at ${configPath}; ${NOT_APPLIED}; ${targetOptOutHint(agent.id, opts.configPath)}`);
   }
-  const targetMode = beforeSnapshot.kind === "file" ? beforeSnapshot.mode : adapter.defaultMode;
-  const rootKey = adapter.rootKey ?? "mcpServers";
+  const targetMode = beforeSnapshot.kind === "file" ? beforeSnapshot.mode : agent.mcpDefaultMode();
+  const rootKey = agent.mcpRootKey() ?? "mcpServers";
 
-  // Universal JSONC sibling guard across all JSON adapters: refuse to silently create
-  // a competing .json file when a .jsonc file already exists (e.g. opencode.jsonc).
-  // Checked whether or not the .json exists: with both present, the tool's effective config is ambiguous.
-  if (adapter.format === "json" && existsSync(`${configPath}c`)) {
-    throw new Error(
-      `mcp-sync: ${configPath}c exists: JSONC files with comments are unsupported until a comment-preserving editor is added; refusing to ${beforeSnapshot.kind === "absent" ? "create a separate" : "modify"} ${configPath}; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`,
-    );
-  }
+  const optOut = `${NOT_APPLIED}; ${targetOptOutHint(agent.id, opts.configPath)}`;
+  agent.assertMcpConfigWritable(configPath, beforeSnapshot.kind === "file" ? "file" : "absent", optOut);
 
-  let originalText = "";
-  let jsonDoc: Record<string, unknown> = {};
-  let existingMap: Record<string, unknown> = {};
-  // For adapters with a nested server map (OpenCode mcp.servers): the root object as read, and the
-  // entries sitting directly under it in the previous layout.
-  let rootObj: Record<string, unknown> = {};
-  const legacyEntries: Record<string, unknown> = {};
-  let nestedIsLegacyServer = false;
-
+  let load = emptyMcpLoad();
   if (beforeSnapshot.kind === "file") {
-    if (adapter.format === "toml") {
-      originalText = readFileSync(configPath, "utf8");
-      let parsed: Record<string, unknown> = {};
-      try {
-        if (originalText.trim()) parsed = Bun.TOML.parse(originalText) as Record<string, unknown>;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`mcp-sync: ${configPath}: invalid TOML (${msg}); ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`);
-      }
-      if (parsed.mcp_servers !== undefined && !isPlainObject(parsed.mcp_servers)) {
-        throw new Error(
-          `mcp-sync: ${configPath}: "mcp_servers" must be a TOML table; refusing to overwrite; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`,
-        );
-      }
-      existingMap = isPlainObject(parsed.mcp_servers)
-        ? { ...(parsed.mcp_servers as Record<string, unknown>) }
-        : {};
-    } else {
-      let parsed: unknown;
-      try {
-        parsed = parseStrictJsonTargetFile(configPath);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`mcp-sync: ${msg}; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`);
-      }
-      if (!isPlainObject(parsed)) {
-        throw new Error(`mcp-sync: ${configPath} must contain a JSON object; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`);
-      }
-      // Fail closed on corrupt root map (null, array, primitive) instead of silently clobbering!
-      const rawMap = parsed[rootKey];
-      if (rawMap !== undefined && !isPlainObject(rawMap)) {
-        const foundType = Array.isArray(rawMap)
-          ? "array"
-          : rawMap === null
-            ? "null"
-            : typeof rawMap;
-        throw new Error(
-          `mcp-sync: ${configPath}: "${rootKey}" must be a JSON object (found ${foundType}); refusing to overwrite; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`,
-        );
-      }
-      jsonDoc = parsed;
-      rootObj = isPlainObject(rawMap) ? { ...rawMap } : {};
-      if (adapter.nestedKey) {
-        const nested = rootObj[adapter.nestedKey];
-        if (nested !== undefined && !isPlainObject(nested)) {
-          throw new Error(
-            `mcp-sync: ${configPath}: "${rootKey}.${adapter.nestedKey}" must be a JSON object; refusing to overwrite; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`,
-          );
-        }
-        existingMap = isPlainObject(nested) ? { ...nested } : {};
-        // A map of servers holds only objects. Anything else at <rootKey>.<nestedKey> is the
-        // previous layout's server *named* like the map (e.g. {"type": "local", ...}); treating it
-        // as the map would write hub entries inside someone's server object.
-        if (isPlainObject(nested) && Object.values(nested).some((v) => !isPlainObject(v))) {
-          nestedIsLegacyServer = true;
-          existingMap = {};
-        }
-        for (const [k, v] of Object.entries(rootObj)) {
-          // A key the agent uses itself (mcp.timeout) is a previous-layout entry only when it holds
-          // a server object; OpenCode's own settings there are not a server.
-          const isLegacyServer = isPlainObject(v) && ((v as Record<string, unknown>).type === "local" || (v as Record<string, unknown>).type === "remote");
-          if (k !== adapter.nestedKey && (!adapter.reservedNames?.includes(k) || isLegacyServer)) {
-            Object.defineProperty(legacyEntries, k, { value: v, enumerable: true, writable: true, configurable: true });
-          }
-        }
-      } else {
-        existingMap = { ...rootObj };
-      }
-    }
+    load = agent.loadMcpFile(configPath, optOut);
   }
+  let existingMap = load.existingMap;
+  const rootObj = load.rootObj;
+  const legacyEntries = load.legacyEntries;
+  let nestedIsLegacyServer = load.nestedIsLegacyServer;
 
   // A ledger record owns an entry only in the file it was written for. A record for another
   // file (the adapter's config moved, e.g. OpenCode following $XDG_CONFIG_HOME) must never claim
@@ -1199,7 +1086,7 @@ function planSingleMcpTarget(
   // Records naming this file under another spelling are re-keyed to the spelling used now, so
   // they still match after the old spelling stops resolving.
   const rekeyed: Array<[string, string]> = [];
-  for (const [recName, rec] of Object.entries(state.mcp[adapter.id])) {
+  for (const [recName, rec] of Object.entries(state.mcp[agent.id] ?? {})) {
     if (rec.configPath === configPath) {
       prevManaged[recName] = rec;
     } else if (physicalPath(rec.configPath) === physicalPath(configPath)) {
@@ -1207,15 +1094,15 @@ function planSingleMcpTarget(
       rekeyed.push([recName, rec.configPath]);
     } else staleRecords.push([recName, rec]);
   }
-  const legacySet = legacyV1?.managed[adapter.id] ?? new Set<string>();
+  const legacySet = legacyV1?.managed[agent.id] ?? new Set<string>();
 
   const ctx: TargetPlanCtx = {
-    adapter,
+    agent,
     configPath,
     existingMap,
-    codexUpdates: new Map(),
+    serverUpdates: new Map(),
     nextAgentMcp: {},
-    nextResolvedLegacySet: new Set(state.resolvedLegacyV1[adapter.id]),
+    nextResolvedLegacySet: new Set(state.resolvedLegacyV1[agent.id]),
     ops: [],
     changeSummaries: [],
     targetMutation: false,
@@ -1233,17 +1120,17 @@ function planSingleMcpTarget(
   // - a record for another such key whose slot now holds the agent's own settings (OpenCode's
   //   mcp.timeout object) is retired, and the settings are left alone. A server object there is
   //   an ordinary previous-layout entry (see the loop below).
-  for (const name of adapter.reservedNames ?? []) {
+  for (const name of agent.mcpReservedNames() ?? []) {
     const rec = Object.prototype.hasOwnProperty.call(prevManaged, name) ? prevManaged[name] : undefined;
     if (!rec) continue;
     const value = rootObj[name];
-    if (name === adapter.nestedKey) {
+    if (name === agent.mcpNestedKey()) {
       if (!nestedIsLegacyServer) continue; // a real map: the record is an entry in it, if any
-      const matches =
-        adapter.legacyNormalizeComparable !== undefined &&
-        sha256Hex(stableJson(adapter.legacyNormalizeComparable(value))) === rec.digest;
+      const legacyNorm = agent.legacyNormalizeMcpEntry(value);
+      const matches = legacyNorm !== null && sha256Hex(stableJson(legacyNorm)) === rec.digest;
       if (!matches) continue; // refused below: not provably agent-hub's
-      const migratedEntry = adapter.normalizeComparable(adapter.legacyToCurrent ? adapter.legacyToCurrent(value) : value);
+      const converted = agent.legacyMcpToCurrent(value);
+      const migratedEntry = agent.normalizeMcpEntry(converted ?? value);
       existingMap = {};
       Object.defineProperty(existingMap, name, { value: migratedEntry, enumerable: true, writable: true, configurable: true });
       ctx.existingMap = existingMap;
@@ -1251,16 +1138,16 @@ function planSingleMcpTarget(
       nestedIsLegacyServer = false;
       ctx.targetMutation = true;
       ctx.ledgerMutation = true;
-      ctx.changeSummaries.push(`move ${name} into ${rootKey}.${adapter.nestedKey}`);
+      ctx.changeSummaries.push(`move ${name} into ${rootKey}.${agent.mcpNestedKey()}`);
       ctx.ops.push({
         domain: "mcp",
         action: "mcp-migrate-layout",
         status: "change",
         destination: `${configPath}#${rootKey}.${name}`,
         observed: `server "${name}" written by sync-agents directly under ${rootKey}, in the previous layout`,
-        intended: `make ${rootKey}.${adapter.nestedKey} a map of servers holding it as ${rootKey}.${adapter.nestedKey}.${name}`,
+        intended: `make ${rootKey}.${agent.mcpNestedKey()} a map of servers holding it as ${rootKey}.${agent.mcpNestedKey()}.${name}`,
         ownershipBasis: rec.basis,
-        reason: `${adapter.label} reads servers from ${rootKey}.${adapter.nestedKey}; the direct ${rootKey}.<name> layout is deprecated`,
+        reason: `${agent.label} reads servers from ${rootKey}.${agent.mcpNestedKey()}; the direct ${rootKey}.<name> layout is deprecated`,
         targetMutation: true,
         ledgerMutation: true,
       });
@@ -1277,17 +1164,17 @@ function planSingleMcpTarget(
       action: "retire-reserved-record",
       status: "change",
       destination: `${configPath}#${rootKey}.${name}`,
-      observed: `${rootKey}.${name} holds ${adapter.label}'s own settings, not the server sync-agents wrote there`,
+      observed: `${rootKey}.${name} holds ${agent.label}'s own settings, not the server sync-agents wrote there`,
       intended: `stop managing ${rootKey}.${name}; leave it untouched`,
       ownershipBasis: rec.basis,
-      reason: `${rootKey}.${name} holds ${adapter.label}'s own settings and ${rootKey}.${adapter.nestedKey}.${name} is absent, so the record describes no entry in this file`,
+      reason: `${rootKey}.${name} holds ${agent.label}'s own settings and ${rootKey}.${agent.mcpNestedKey()}.${name} is absent, so the record describes no entry in this file`,
       targetMutation: false,
       ledgerMutation: true,
     });
   }
   if (nestedIsLegacyServer) {
     throw new Error(
-      `mcp-sync: ${configPath}: "${rootKey}.${adapter.nestedKey}" holds values that are not server objects, so it is not ${adapter.label}'s server map (the previous layout's server named "${adapter.nestedKey}" looks like this); fix or remove it by hand; refusing to overwrite; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`,
+      `mcp-sync: ${configPath}: "${rootKey}.${agent.mcpNestedKey()}" holds values that are not server objects, so it is not ${agent.label}'s server map (the previous layout's server named "${agent.mcpNestedKey()}" looks like this); fix or remove it by hand; refusing to overwrite; ${NOT_APPLIED}; ${targetOptOutHint(agent.id, opts.configPath)}`,
     );
   }
 
@@ -1298,31 +1185,29 @@ function planSingleMcpTarget(
     const entry = legacyEntries[name];
     // Own-property lookup: a key like "__proto__" must not find Object.prototype as a record.
     const rec = Object.prototype.hasOwnProperty.call(prevManaged, name) ? prevManaged[name] : undefined;
-    const legacyDigest = adapter.legacyNormalizeComparable
-      ? sha256Hex(stableJson(adapter.legacyNormalizeComparable(entry)))
-      : null;
+    const legacyNorm = agent.legacyNormalizeMcpEntry(entry);
+    const legacyDigest = legacyNorm !== null ? sha256Hex(stableJson(legacyNorm)) : null;
     const inNested = Object.prototype.hasOwnProperty.call(existingMap, name);
     if (rec && !inNested && legacyDigest === rec.digest) {
       // Write it in the current shape: legacyToCurrent turns the old `enabled` into `disabled`.
-      const migratedEntry = adapter.normalizeComparable(
-        adapter.legacyToCurrent ? adapter.legacyToCurrent(entry) : entry,
-      );
+      const converted = agent.legacyMcpToCurrent(entry);
+      const migratedEntry = agent.normalizeMcpEntry(converted ?? entry);
       existingMap[name] = migratedEntry;
       prevManaged[name] = { ...rec, digest: sha256Hex(stableJson(migratedEntry)) };
       migrated.add(name);
       // The record is re-baselined to the current shape's digest, so the ledger changes too.
       ctx.targetMutation = true;
       ctx.ledgerMutation = true;
-      ctx.changeSummaries.push(`move ${name} to ${rootKey}.${adapter.nestedKey}`);
+      ctx.changeSummaries.push(`move ${name} to ${rootKey}.${agent.mcpNestedKey()}`);
       ctx.ops.push({
         domain: "mcp",
         action: "mcp-migrate-layout",
         status: "change",
         destination: `${configPath}#${rootKey}.${name}`,
         observed: `entry "${name}" written by sync-agents directly under ${rootKey}`,
-        intended: `move it to ${rootKey}.${adapter.nestedKey}.${name}`,
+        intended: `move it to ${rootKey}.${agent.mcpNestedKey()}.${name}`,
         ownershipBasis: rec.basis,
-        reason: `${adapter.label} reads servers from ${rootKey}.${adapter.nestedKey}; the direct ${rootKey}.<name> layout is deprecated`,
+        reason: `${agent.label} reads servers from ${rootKey}.${agent.mcpNestedKey()}; the direct ${rootKey}.<name> layout is deprecated`,
         targetMutation: true,
         ledgerMutation: true,
       });
@@ -1335,9 +1220,9 @@ function planSingleMcpTarget(
         observed: rec
           ? `entry "${name}" under ${rootKey} differs from what sync-agents recorded`
           : `unmanaged entry "${name}" directly under ${rootKey}`,
-        intended: `manage "${name}" at ${rootKey}.${adapter.nestedKey}.${name}`,
+        intended: `manage "${name}" at ${rootKey}.${agent.mcpNestedKey()}.${name}`,
         ownershipBasis: rec ? rec.basis : "none",
-        reason: `refusing to manage "${name}" in ${rootKey}.${adapter.nestedKey} while ${rootKey}.${name} also names it`,
+        reason: `refusing to manage "${name}" in ${rootKey}.${agent.mcpNestedKey()} while ${rootKey}.${name} also names it`,
         nextStep: servers.has(name)
           ? `Remove or rename ${rootKey}.${name} in ${configPath}, or rename the hub server`
           : `Remove or rename ${rootKey}.${name} in ${configPath}`,
@@ -1353,7 +1238,7 @@ function planSingleMcpTarget(
         observed: `entry "${name}" directly under ${rootKey} (the deprecated layout), not written by sync-agents`,
         intended: "leave it where it is",
         ownershipBasis: "none",
-        reason: `sync-agents does not manage "${name}"; ${adapter.label} deprecates the direct ${rootKey}.<name> layout, so move it to ${rootKey}.${adapter.nestedKey}.${name} yourself when convenient`,
+        reason: `sync-agents does not manage "${name}"; ${agent.label} deprecates the direct ${rootKey}.<name> layout, so move it to ${rootKey}.${agent.mcpNestedKey()}.${name} yourself when convenient`,
         targetMutation: false,
         ledgerMutation: false,
       });
@@ -1364,7 +1249,7 @@ function planSingleMcpTarget(
     // A record this run removes (server gone from the hub, disabled for this agent, or handled
     // as a reserved name) is reported by that removal, not as a re-key.
     if (!servers.has(recName) || !Object.prototype.hasOwnProperty.call(prevManaged, recName)) continue;
-    if (servers.get(recName)?.[adapter.id] === null) continue;
+    if (servers.get(recName)?.[agent.id] === null) continue;
     ctx.ledgerMutation = true;
     ctx.changeSummaries.push(`rekey record ${recName} to ${configPath}`);
     ctx.ops.push({
@@ -1390,9 +1275,9 @@ function planSingleMcpTarget(
       status: "change",
       destination: `${rec.configPath}#${recName}`,
       observed: `ownership record for "${recName}" in ${rec.configPath}`,
-      intended: `stop managing "${recName}" in ${rec.configPath}; ${adapter.label} now reads ${configPath}`,
+      intended: `stop managing "${recName}" in ${rec.configPath}; ${agent.label} now reads ${configPath}`,
       ownershipBasis: rec.basis,
-      reason: `${adapter.label}'s config moved from ${rec.configPath} to ${configPath}; the record does not describe the file being synced, so it is retired and ${rec.configPath} is left untouched`,
+      reason: `${agent.label}'s config moved from ${rec.configPath} to ${configPath}; the record does not describe the file being synced, so it is retired and ${rec.configPath} is left untouched`,
       nextStep: `Remove "${recName}" from ${rec.configPath} by hand if you no longer want it there`,
       targetMutation: false,
       ledgerMutation: true,
@@ -1400,17 +1285,17 @@ function planSingleMcpTarget(
   }
 
   for (const [name, compiledPerAgent] of servers) {
-    if (!Object.prototype.hasOwnProperty.call(compiledPerAgent, adapter.id)) {
-      throw new Error(`mcp-sync: internal error: ${adapter.id} was planned but not compiled for "${name}"`);
+    if (!Object.prototype.hasOwnProperty.call(compiledPerAgent, agent.id)) {
+      throw new Error(`mcp-sync: internal error: ${agent.id} was planned but not compiled for "${name}"`);
     }
-    const desired = compiledPerAgent[adapter.id]!;
+    const desired = compiledPerAgent[agent.id]!;
     const hasExisting = Object.prototype.hasOwnProperty.call(ctx.existingMap, name);
     const managedRec = Object.prototype.hasOwnProperty.call(prevManaged, name)
       ? prevManaged[name]!
       : undefined;
     const isLegacy = !managedRec && legacySet.has(name);
     const comparableExisting = hasExisting
-      ? adapter.normalizeComparable(ctx.existingMap[name])
+      ? agent.normalizeMcpEntry(ctx.existingMap[name])
       : null;
     const existingDigest = comparableExisting ? sha256Hex(stableJson(comparableExisting)) : null;
 
@@ -1434,43 +1319,23 @@ function planSingleMcpTarget(
 
   for (const op of ctx.ops) {
     if (op.status === "conflict") {
-      const hint = targetOptOutHint(adapter.id, opts.configPath);
+      const hint = targetOptOutHint(agent.id, opts.configPath);
       op.nextStep = op.nextStep ? `${op.nextStep}; or ${hint}` : hint;
     }
   }
 
   let renderedContent: string | undefined;
   if (ctx.targetMutation) {
-    if (adapter.format === "toml") {
-      try {
-        renderedContent = rewriteCodexToml(originalText, ctx.codexUpdates);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`mcp-sync: ${configPath}: ${msg}; ${NOT_APPLIED}; ${targetOptOutHint(adapter.id, opts.configPath)}`);
-      }
-    } else {
-      let rootValue: Record<string, unknown> = ctx.existingMap;
-      if (adapter.nestedKey) {
-        // Keep the root object's key order and everything in it except migrated entries.
-        // defineProperty, not assignment: a user key named "__proto__" must stay an own key.
-        rootValue = {};
-        const put = (k: string, v: unknown) =>
-          Object.defineProperty(rootValue, k, { value: v, enumerable: true, writable: true, configurable: true });
-        for (const [k, v] of Object.entries(rootObj)) {
-          if (k === adapter.nestedKey) put(k, ctx.existingMap);
-          else if (!migrated.has(k)) put(k, v);
-        }
-        if (!Object.prototype.hasOwnProperty.call(rootValue, adapter.nestedKey)) {
-          put(adapter.nestedKey, ctx.existingMap);
-        }
-      }
-      const nextDoc = { ...jsonDoc, [rootKey]: rootValue };
-      renderedContent = `${JSON.stringify(nextDoc, null, 2)}\n`;
-    }
+    renderedContent = agent.renderMcpFile({
+      load,
+      existingMap: ctx.existingMap,
+      serverUpdates: ctx.serverUpdates,
+      migrated,
+    }, optOut);
   }
 
   return {
-    agent: adapter.id,
+    agent: agent.id,
     rootDir,
     configPath,
     ops: ctx.ops,
@@ -1482,7 +1347,7 @@ function planSingleMcpTarget(
     nextAgentMcp: ctx.nextAgentMcp,
     nextResolvedLegacyV1: [...ctx.nextResolvedLegacySet].sort(),
     basis: ctx.basisUsed,
-    summaryReason: ctx.changeSummaries.join("; ") || `sync ${adapter.id} MCP config`,
+    summaryReason: ctx.changeSummaries.join("; ") || `sync ${agent.id} MCP config`,
   };
 }
 
@@ -1499,34 +1364,39 @@ export function planMcpSync(
     configPath?: string;
     /** XDG config base (`$XDG_CONFIG_HOME` or `~/.config`); defaults to `~/.config`. */
     configBase?: string;
-    /** Absolute Grok Build home (`$GROK_HOME` or `~/.grok`). */
-    grokHome?: string;
+    /** Installed agent adapters for this run (MCP roots already fixed on each adapter). */
+    agents: readonly AgentAdapter[];
     disownLegacy: Array<{ agent: AgentId; name: string }>;
   },
 ): { targets: PlannedMcpTarget[]; globalOps: PlannedOp[]; warnings: PlaintextSecretWarning[] } {
   const warnings: PlaintextSecretWarning[] = [];
-  const servers = loadCanonicalServers(canonicalHubPath, opts.activeTargets, warnings, { execPath: defaultExecPath(homeDir) });
-  const now = new Date().toISOString();
+  const clock = new SystemClock();
+  const servers = loadCanonicalServers(
+    canonicalHubPath,
+    opts.agents,
+    opts.activeTargets,
+    warnings,
+    { execPath: defaultExecPath(homeDir) },
+  );
+  const now = clock.nowIso();
   const { disownByAgent, globalOps } = validateDisownRequests(opts.disownLegacy, legacyV1, servers);
-  const grokHome = opts.grokHome ?? join(homeDir, ".grok");
-
   const targets: PlannedMcpTarget[] = [];
-  for (const adapter of MCP_ADAPTERS) {
-    if (opts.activeTargets && !opts.activeTargets.has(adapter.id)) continue;
+  for (const agent of opts.agents) {
+    if (opts.activeTargets && !opts.activeTargets.has(agent.id)) continue;
+    if (!agent.mcpConfigPath()) continue;
     const plan = planSingleMcpTarget(
-      adapter,
+      agent,
       homeDir,
       servers,
       state,
       legacyV1,
-      disownByAgent[adapter.id],
+      disownByAgent[agent.id],
       now,
       {
         adopt: opts.adopt,
         force: opts.force,
         configPath: opts.configPath ?? "~/.config/agent-hub/config.json",
         configBase: opts.configBase ?? join(homeDir, ".config"),
-        grokHome,
       },
     );
     if (plan) targets.push(plan);
@@ -1535,96 +1405,4 @@ export function planMcpSync(
   return { targets, globalOps, warnings };
 }
 
-export function applyMcpTarget(
-  plan: PlannedMcpTarget,
-  canonicalHubPath: string,
-  state: OwnershipStateV2,
-  statePath: string,
-  journalPath: string,
-  flags: { adopt: boolean; force: boolean; forceSkill: boolean },
-  hooks?: ApplyHooks,
-): OwnershipStateV2 {
-  if (!plan.targetMutation && !plan.ledgerMutation) {
-    return state;
-  }
-
-  const stateDelta: StateDelta = plan.ledgerMutation
-    ? {
-        kind: "mcp-target",
-        agent: plan.agent,
-        nextAgentMcp: plan.nextAgentMcp,
-        resolvedLegacyV1: plan.nextResolvedLegacyV1,
-      }
-    : { kind: "none" };
-
-  // Direct state-commit path for ledger-only operations (no target-write journal).
-  if (!plan.targetMutation && plan.ledgerMutation) {
-    const live = captureFileSnapshot(plan.configPath);
-    if (!snapshotsEqual(live, plan.beforeSnapshot)) {
-      throw new Error(
-        `stale snapshot: ${plan.configPath} changed after planning; refusing ledger-only update`,
-      );
-    }
-    hooks?.beforeLedgerOnlyCommit?.(`mcp-ledger ${plan.agent}`);
-    const nextState = applyStateDelta(state, stateDelta);
-    saveOwnershipState(statePath, nextState);
-    return nextState;
-  }
-
-  const rendered = plan.renderedContent!;
-  const owner =
-    plan.beforeSnapshot.kind === "file"
-      ? { uid: plan.beforeSnapshot.uid, gid: plan.beforeSnapshot.gid }
-      : predictNewEntryOwner(dirname(plan.configPath));
-
-  const afterSnapshot: TargetSnapshot = {
-    kind: "file",
-    sha256: sha256Hex(Buffer.from(rendered, "utf8")),
-    mode: plan.targetMode & 0o7777,
-    uid: owner.uid,
-    gid: owner.gid,
-  };
-
-  const opId = `mcp-${plan.agent}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-  const journal: PendingJournalRecord = {
-    version: 1,
-    opId,
-    hubPath: canonicalHubPath,
-    expectedStateGeneration: state.generation,
-    targetStateGeneration: plan.ledgerMutation ? state.generation + 1 : state.generation,
-    kind: "mcp-write",
-    authorization: {
-      flags,
-      basis: plan.basis,
-      reason: plan.summaryReason,
-    },
-    destination: plan.configPath,
-    before: plan.beforeSnapshot,
-    after: afterSnapshot,
-    stateDelta,
-  };
-
-  writeJournal(journalPath, journal);
-  hooks?.beforeTargetMutate?.(journal);
-
-  const live = captureFileSnapshot(plan.configPath);
-  if (!snapshotsEqual(live, plan.beforeSnapshot)) {
-    clearJournal(journalPath);
-    throw new Error(
-      `stale snapshot: ${plan.configPath} changed after planning (contents, permissions, or ownership drifted); preserving newer file`,
-    );
-  }
-
-  atomicWriteDurable(plan.configPath, rendered, plan.targetMode, plan.targetMode);
-  hooks?.afterTargetMutate?.(journal);
-
-  let nextState = state;
-  if (plan.ledgerMutation) {
-    nextState = applyStateDelta(state, stateDelta);
-    saveOwnershipState(statePath, nextState);
-    hooks?.afterStateCommit?.(journal);
-  }
-
-  clearJournal(journalPath);
-  return nextState;
-}
+export { applyMcpTarget } from "./mcp-apply.ts";
