@@ -1,0 +1,15 @@
+bun test v1.4.5 (826ef2a6f)
+
+test/grok-target.test.ts:
+(pass) Grok Build target (flyingrobots/agent-hub#98) > parseTargetSelector accepts grok, grok:mcp and grok:links [0.06ms]
+(pass) Grok Build target (flyingrobots/agent-hub#98) > Grok MCP compile maps ${env:NAME} to ${NAME} for stdio, http and sse [0.22ms]
+(pass) Grok Build target (flyingrobots/agent-hub#98) > sync writes Grok rules and skills under $GROK_HOME and passes --check [6.25ms]
+(pass) Grok Build target (flyingrobots/agent-hub#98) > sync compiles MCP into config.toml [mcp_servers.*], preserves unrelated tables, and prunes [4.70ms]
+(pass) Grok Build target (flyingrobots/agent-hub#98) > absolute GROK_HOME / SyncOptions.grokHome is the root; absent root skips the target [3.20ms]
+(pass) Grok Build target (flyingrobots/agent-hub#98) > machine instructions retarget Grok rules/AGENTS.md to the generated file [2.56ms]
+(pass) Grok Build target (flyingrobots/agent-hub#98) > hub commands and agents sync to Grok as Markdown [4.00ms]
+
+ 7 pass
+ 0 fail
+ 37 expect() calls
+Ran 7 tests across 1 file. [58.00ms]
